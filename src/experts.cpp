@@ -222,7 +222,7 @@ at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, con
         ids = all.narrow(1, 0, moe::topk).to(at::kLong).contiguous();
         mixing = all.narrow(1, moe::topk, moe::topk).contiguous();
     }
-    if (timing::active) timing::sample_routes(ids);
+    if (timing::active) timing::sample_routes(ids,count==tokens?0:int(count));
     if (profile_layer_) profile_routes(profile_layer_, ids,step);
 #ifdef CLOUDSLLM_USE_FLASHINFER
     if (fi_) {

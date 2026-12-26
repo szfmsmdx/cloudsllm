@@ -51,6 +51,12 @@ def estimate(row, r):
         nbytes = b*24*8*(576+256)
         key = "h2d" if phase == "restore" else "d2h"
         return dict(pages=b, bytes=nbytes, host_ms=nbytes/r[key]/1e6)
+    if phase in ("checkpoint_load", "checkpoint_save"):
+        if b != 1 or t != 0:
+            raise ValueError("Expected one checkpoint per transfer")
+        nbytes = 69*12*(128*128*4+3*3*128*2) + 5*1024*576+8
+        key = "h2d" if phase == "checkpoint_load" else "d2h"
+        return dict(checkpoints=b, bytes=nbytes, host_ms=nbytes/r[key]/1e6)
     if phase not in ("prefill", "verify", "single") or not 1 <= b <= 48 or not 1 <= t <= span <= 2**20:
         raise ValueError("Invalid forward shape")
     if not b*t*(t+1)//2 <= visible <= b*t*span or (phase == "verify" and t != 5):
@@ -87,6 +93,20 @@ def estimate(row, r):
     # and result all-to-alls use the outgoing nonlocal payload convention.
     reductions = rows*(94*width*2 + 92*(width+latent)*4)
     reduce_bus = reductions*2*7//8
+    # Replicated input, sharded FP32 router, one all-gather of global IDs
+    # and coefficients per layer. Each rank contributes one local slice.
+    gate_rows = row.get("gate_gather_rows", 0)
+    if type(gate_rows) is not int or not 0 <= gate_rows < rows or (gate_rows and 8*gate_rows < rows):
+        raise ValueError("Invalid row-sharded gate count")
+    gate_bus = 92*gate_rows*32*4*7
+    reduce_bus += gate_bus
+    # The optional FFN path scatters the FP32 sum and gathers BF16 outputs.
+    # Weights stay resident in full. Only local rows need the expansion GEMM.
+    scattered = row.get("ffn_rs_layers", 0)
+    if type(scattered) is not int or not 0 <= scattered <= 92 or (scattered and rows % 8):
+        raise ValueError("Invalid FFN reduce-scatter count or shape")
+    reduce_bus -= scattered*rows*((width+latent)*4-width*2)*7//8
+    macs -= scattered*rows*width*latent*7//8
     # For variable-width peer pushes, report mean nonlocal bytes per rank.
     positions = row.get("pushed_positions", q*8*aligned if span > 2048 else 0)
     if not 0 <= positions <= q*8*aligned:
@@ -97,7 +117,8 @@ def estimate(row, r):
     fabric_ms = reduce_bus/r["reduce"]/1e6 + exchange/r["exchange"]/1e6
     return dict(weight_gb=weight_bytes/1e9, recurrent_gb=state_bytes/1e9,
                 expert_weight_gb=critical*expert*17/32/1e9, tflop=2*macs/1e12,
-                reduce_bus_gb=reduce_bus/1e9, exchange_out_gb=exchange/1e9,
+                reduce_bus_gb=reduce_bus/1e9, gate_gather_bus_gb=gate_bus/1e9,
+                ffn_rs_layers=scattered, exchange_out_gb=exchange/1e9,
                 hbm_ms=hbm_ms, bf16_ms=compute_ms, fabric_ms=fabric_ms,
                 resource_floor_ms=max(hbm_ms, compute_ms, fabric_ms))
 

@@ -23,6 +23,7 @@ struct Point {
 struct Trace {
     std::vector<Point> events;
     std::vector<at::Tensor> routes;
+    int gate_gather_rows=0,ffn_rs_layers=0;
     at::Tensor lengths;
     std::pair<int,int> volume() {
         // Deferred snapshot outside the timed interval. Keep one handle to
@@ -98,6 +99,8 @@ struct Trace {
         if (!routes.empty()) {
             auto [experts,assignments]=volume();
             line<<",\"critical_experts\":"<<experts<<",\"critical_routes\":"<<assignments;
+            line<<",\"gate_gather_rows\":"<<gate_gather_rows
+                <<",\"ffn_rs_layers\":"<<ffn_rs_layers;
         }
         line<<",\"stage_ms\":{";
         for (size_t i=0;i<names.size();++i)
@@ -118,8 +121,15 @@ Meter::~Meter() { if (active==impl_.get()) active=nullptr; }
 void sample_bounds(const at::Tensor& lengths) {
     if (active) active->pending.back()->lengths=lengths.clone();
 }
-void sample_routes(const at::Tensor& indices) {
-    if (active) active->pending.back()->routes.push_back(indices);
+void sample_routes(const at::Tensor& indices,int gathered_rows) {
+    if (!active) return;
+    auto& trace=*active->pending.back();
+    TORCH_CHECK(trace.routes.empty() || trace.gate_gather_rows==gathered_rows);
+    trace.gate_gather_rows=gathered_rows;
+    trace.routes.push_back(indices);
+}
+void sample_ffn_scatter() {
+    if (active) ++active->pending.back()->ffn_rs_layers;
 }
 void record(Meter::Impl& m,Stage stage) { m.pending.back()->push(stage); }
 void Meter::start(int batch,int steps,int span,int64_t visible,const char* phase,Counter& counter) {
@@ -135,6 +145,8 @@ void Meter::start(int batch,int steps,int span,int64_t visible,const char* phase
     trace.phase=phase;
     trace.counter=&counter;
     trace.count=0;
+    trace.gate_gather_rows=0;
+    trace.ffn_rs_layers=0;
     trace.push(Stage::inputs);
     if (m.detailed) active=&m;
 }

@@ -27,7 +27,8 @@ private:
 extern thread_local Meter::Impl* active;
 void record(Meter::Impl&,Stage);
 void sample_bounds(const at::Tensor& lengths);
-void sample_routes(const at::Tensor& indices);
+void sample_routes(const at::Tensor& indices,int gathered_rows=0);
+void sample_ffn_scatter();
 inline void mark(Stage stage) {
     if (active) record(*active,stage);
 }

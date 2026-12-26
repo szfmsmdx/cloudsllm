@@ -31,6 +31,24 @@ class TrafficTest(unittest.TestCase):
         self.assertEqual(estimate(row, self.measured)["bytes"], 300*159744)
         self.assertAlmostEqual(estimate(row, self.measured)["host_ms"], 300*159744/47e6)
 
+    def test_checkpoint_traffic(self):
+        row = dict(phase="checkpoint_load", batch=1, steps=0, span=0, visible=0, total_ms=3)
+        self.assertAlmostEqual(estimate(row, self.measured)["host_ms"], 59120648/47e6)
+        self.assertAlmostEqual(estimate(dict(row, phase="checkpoint_save"), self.measured)["host_ms"],
+                               59120648/33e6)
+
+    def test_sharded_router_and_projection(self):
+        old = estimate(self.row, self.measured)
+        sharded = estimate(dict(self.row, gate_gather_rows=60, ffn_rs_layers=92), self.measured)
+        gate = 60*32*4*7*92/1e9
+        self.assertEqual(sharded["weight_gb"], old["weight_gb"])
+        self.assertEqual(sharded["gate_gather_bus_gb"], gate)
+        self.assertAlmostEqual(old["reduce_bus_gb"]-sharded["reduce_bus_gb"], 92*240*25088/1e9-gate)
+        self.assertAlmostEqual(old["tflop"]-sharded["tflop"], 2*92*210*7168*3584/1e12)
+        for bad in (dict(gate_gather_rows=25), dict(ffn_rs_layers=93), dict(ffn_rs_layers=-1)):
+            with self.assertRaises(ValueError):
+                estimate(dict(self.row, **bad), self.measured)
+
     def test_rates_and_event_checks(self):
         lines = [json.dumps(dict(name=name, unit=unit, rates=[self.measured[k]]*8))
                  for k, (name, unit) in RATE_NAMES.items()]

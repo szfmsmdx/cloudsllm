@@ -261,6 +261,59 @@ class Probe:
         report(self.rank, "graph", batch=b, span=span, median_ms=statistics.median(latency),
                min_ms=min(latency), n=len(latency))
 
+    def compare_chunks(self):
+        """Replay a 4096-token continuation without modifying any shared prefix.
+
+        Run last so the extra draws and reuse of suffix pages never influence
+        the normal long-context checks. Include draft cache updates in the time.
+        """
+        length = 4096
+        slot = ints([0])
+        data = self.random((1, length), True)
+        pages = torch.cat([self.bank, self.suffix.flatten()[:length//64]]).view(1, -1)
+        sizes = [1024, 2048, 4096]
+        times = {n: [] for n in sizes}
+        golden = None
+        for i in range(4):
+            # One untimed warm-up, then rotate which size runs first.
+            order = (i-1) % len(sizes) if i else 0
+            for n in sizes[order:] + sizes[:order]:
+                self.net.copy_state(self.master, 0)
+                self.draft.copy_state(self.master, 0)
+                self.draft.select(slot)
+                counts = ints([n])
+                calls = []
+                for j in range(0, length, n):
+                    start = self.prefix+j
+                    calls.append((data[:, j:j+n], pages[:, :(start+n)//64],
+                                  ints([start]), start+n))
+                torch.cuda.synchronize()
+                begin = time.monotonic()
+                for x, table, lens, end in calls:
+                    self.net.select(slot, table, lens)
+                    logits, taps = self.net.forward(x, end, False, True, True)
+                    self.draft.append(taps, counts)
+                torch.cuda.synchronize()
+                ms = (time.monotonic()-begin)*1000
+                elapsed = self.group.gather(torch.tensor([ms], device="cuda")).max().item()
+                assert not self.net.error.item() and self.net.lengths.item() == self.prefix+length
+                scores = logits.float().flatten()
+                assert torch.isfinite(scores).all()
+                if golden is None:
+                    golden = scores.clone()
+                cos = torch.nn.functional.cosine_similarity(golden, scores, dim=0).item()
+                same = golden.argmax().item() == scores.argmax().item()
+                report(self.rank, "chunk_check", prefix=self.prefix, chunk=n, repetition=i,
+                       total_ms=elapsed, cosine=cos, top1_equal=same)
+                if cos <= .97:
+                    raise AssertionError("Chunking divergence")
+                if i:
+                    times[n].append(elapsed)
+        for n in sizes:
+            report(self.rank, "chunk_timing", prefix=self.prefix, chunk=n,
+                   tokens=length, median_ms=statistics.median(times[n]), samples_ms=times[n])
+        self.memory()
+
     def execute(self):
         if self.a.input:
             self.alignment()
@@ -272,6 +325,8 @@ class Probe:
             self.rollback()
             self.verify(anchors)
             self.memory()
+        if self.a.compare_chunks:
+            self.compare_chunks()
 
 
 def main():
@@ -288,6 +343,7 @@ def main():
     p.add_argument("--samples", type=int, default=5)
     p.add_argument("--graph", action="store_true")
     p.add_argument("--host-check", action="store_true")
+    p.add_argument("--compare-chunks", action="store_true")
     args = p.parse_args()
     if (not 3 <= args.batch <= 48 or not 2*args.batch < args.states <= 240 or
             not 64 <= args.chunk <= 4096 or args.chunk%64 or args.samples <= 0 or
@@ -295,6 +351,8 @@ def main():
             or args.prefix != sorted(set(args.prefix)) or len(args.prefix)>32
             or args.pages < max(args.prefix)//64 + 2*args.batch):
         p.error("Invalid shape, page count or prefix lengths")
+    if args.compare_chunks and (args.batch < 32 or max(args.prefix)+4096 > 1<<20):
+        p.error("Chunk comparison needs 64 suffix pages and room for 4096 more tokens")
     if args.graph and os.environ.get("CLOUDSLLM_MOE_PROFILE") == "1":
         p.error("Graph capture cannot include synchronous route tracing")
     if any(k.startswith("SGLANG_SIMULATE_ACC_") for k in os.environ):
