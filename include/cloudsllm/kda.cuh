@@ -19,6 +19,9 @@ struct Arguments {
     __nv_bfloat16* output;                   // [B,T,H,D] before o_proj
     float* journal;                          // null or [B,T,H,3,D] decay,key,update
     int batch, steps, heads;
+    // Optional device [B] map into state/history only. Caller guarantees
+    // distinct, valid physical slots, unchanged until a pending commit.
+    const int* slots = nullptr;
 };
 
 // Null journal commits all steps. Non-null journal verifies up to 5 steps

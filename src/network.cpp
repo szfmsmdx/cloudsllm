@@ -1,6 +1,8 @@
 #include "cloudsllm/network.hpp"
+#include "cloudsllm/paged.hpp"
 #include "cloudsllm/experts.hpp"
 #include "cloudsllm/kda.cuh"
+#include "cloudsllm/kda_prefill.cuh"
 #include "cloudsllm/ops.cuh"
 #include "cloudsllm/weights.hpp"
 
@@ -79,6 +81,14 @@ void Parallel::broadcast(Tensor x) const {
     check_data(rank(), x);
     check(ncclBroadcast(x.const_data_ptr(), x.mutable_data_ptr(), x.numel(),
                         nccl_type(x.scalar_type()), 0, impl_->comm, stream()));
+}
+Tensor Parallel::exchange(const Tensor& x) const {
+    check_data(rank(),x);
+    TORCH_CHECK(x.size(0) == tp);
+    auto y = at::empty_like(x);
+    check(ncclAlltoAll(x.const_data_ptr(),y.mutable_data_ptr(),x.numel()/tp,
+                       nccl_type(x.scalar_type()),impl_->comm,stream()));
+    return y;
 }
 Tensor Parallel::gather(const Tensor& x) const {
     check_data(rank(),x);
@@ -181,7 +191,7 @@ struct Recurrent {
         state = at::zeros({b,heads,128,128},conv.options());
         history = at::zeros({b,3,3,heads,128},qkvg.options());
     }
-    Tensor run(const Tensor& x, int b, int t, bool verify) {
+    Tensor run(const Tensor& x, int b, int t, bool verify, const Tensor& slots, bool chunked) {
         auto z = project(x,qkvg).view({b*t,4,heads*128}).transpose(0,1).contiguous();
         auto f = project(project(x,f_a),f_b);
         auto logits = project(x,beta);
@@ -193,8 +203,13 @@ struct Recurrent {
         args = {ptr(z[0]),ptr(z[1]),ptr(z[2]),ptr(f),ptr(z[3]),ptr(logits),
                 conv.data_ptr<float>(),decay.data_ptr<float>(),bias.data_ptr<float>(),
                 norm.data_ptr<float>(),state.data_ptr<float>(),ptr(history),ptr(y),
-                verify ? journal.data_ptr<float>() : nullptr,b,t,heads};
-        C10_CUDA_CHECK(kda::cloudsllm_kda_forward(args,stream()));
+                verify ? journal.data_ptr<float>() : nullptr,b,t,heads,slots.defined() ? slots.const_data_ptr<int>() : nullptr};
+        if (chunked && !verify && t >= 64) {
+            auto bytes = kda::cloudsllm_kda_workspace(b,t,heads);
+            TORCH_CHECK(bytes>0, "Invalid KDA workspace");
+            auto workspace = at::empty({int64_t(bytes)},x.options().dtype(at::kByte));
+            C10_CUDA_CHECK(kda::cloudsllm_kda_prefill(args,workspace.data_ptr(),bytes,stream()));
+        } else C10_CUDA_CHECK(kda::cloudsllm_kda_forward(args,stream()));
         return project(y,output);
     }
     void commit(const Tensor& keep, const Tensor& invalid) {
@@ -209,6 +224,7 @@ struct Recurrent {
 // indexer selects every causal key. Store compact FP8, expand per TP shard.
 struct SparseAttention {
     Tensor qa, qan, qb, kva, kvn, kvb, gate, output, cache;
+    std::optional<Retriever> retriever;
     SparseAttention(const Weights& w, const std::string& p) :
         qa(w.get(p+"q_a_proj.weight")), qan(w.get(p+"q_a_layernorm.weight")),
         qb(w.get(p+"q_b_proj.weight",0)), kva(w.get(p+"kv_a_proj_with_mqa.weight")),
@@ -219,6 +235,15 @@ struct SparseAttention {
     }
     void reset(int b, int capacity) {
         cache = at::zeros({b,capacity,kv_dim},qa.options().dtype(at::kByte));
+    }
+    Tensor paged(const Tensor& x, const PagedPool& pool, const Tensor& pages,
+                 const Tensor& lengths, int span) {
+        auto latent_q = rms(project(x,qa),qan);
+        auto low = project(x,kva);
+        auto kv = at::cat({rms(low.narrow(1,0,latent),kvn),low.narrow(1,latent,64)},1);
+        auto values = retriever->run(pool,pages,lengths,span,x,latent_q,kv);
+        values.mul_(project(x,gate).sigmoid_());
+        return project(values,output);
     }
     Tensor run(const Tensor& x, const Tensor& pos, int span) {
         const int64_t b = pos.size(0), t = pos.size(1);
@@ -266,7 +291,10 @@ struct Network::Impl {
     std::vector<Layer> layers;
     MixNorm last;
     Tensor embedding, head, lengths, invalid;
-    int batch = 0, capacity = 0, pending = 0;
+    int batch = 0, capacity = 0, pending = 0, state_count = 0;
+    std::unique_ptr<PagedPool> pool;
+    Tensor slots, pages;
+    bool chunked = false;
     Impl(const Weights& w,std::shared_ptr<Parallel> g,int n)
         : group(std::move(g)), last(w,"model.output_attn_res","model.norm") {
         TORCH_CHECK(n > 0 && n <= 93 && group && group->rank() == w.rank());
@@ -289,9 +317,10 @@ struct Network::Impl {
 Network::Network(const Weights& w, std::shared_ptr<Parallel> g, int layers)
     : impl_(std::make_unique<Impl>(w,std::move(g),layers)) {}
 Network::~Network() = default;
+void Network::chunked(bool enable) { impl_->chunked=enable; }
 void Network::reset(int batch, int capacity) {
     auto& m = *impl_;
-    TORCH_CHECK(batch > 0 && batch <= 48 && capacity > 0 && capacity <= 2048,
+    TORCH_CHECK(!m.pool && batch > 0 && batch <= 48 && capacity > 0 && capacity <= 2048,
                 "Short-span probe requires B <= 48 and capacity <= 2048");
     m.batch = batch; m.capacity = capacity; m.pending = 0;
     auto options = m.head.options().dtype(at::kInt);
@@ -300,6 +329,66 @@ void Network::reset(int batch, int capacity) {
     for (auto& layer : m.layers) {
         if (layer.recurrent) layer.recurrent->reset(batch);
         else layer.sparse->reset(batch,capacity);
+    }
+}
+void Network::enable_paged(const Weights& w, int pages, int states) {
+    auto& m = *impl_;
+    TORCH_CHECK(!m.pending && !m.pool && states >= 1 && states <= 240 &&
+                w.rank() == m.group->rank());
+    m.state_count = states;
+    m.batch = 0;
+    m.invalid = at::zeros({1},m.head.options().dtype(at::kInt));
+    int number = 0;
+    for (size_t i=0; i<m.layers.size(); ++i) {
+        auto& l = m.layers[i];
+        if (l.recurrent) l.recurrent->reset(states);
+        else {
+            l.sparse->cache = Tensor();
+            l.sparse->retriever.emplace(w,i,number++);
+        }
+    }
+    TORCH_CHECK(number > 0, "Need at least one DSA layer");
+    m.pool = std::make_unique<PagedPool>(pages,number,m.group);
+}
+
+void Network::select(Tensor slots, Tensor pages, Tensor lengths) {
+    auto& m = *impl_;
+    TORCH_CHECK(!m.pending && m.pool, "No pool or outstanding verification");
+    for (auto& a : {slots,pages,lengths}) {
+        check_data(m.group->rank(),a);
+        TORCH_CHECK(a.scalar_type() == at::kInt);
+    }
+    TORCH_CHECK(slots.dim()==1 && slots.numel() <= std::min(m.state_count,48) &&
+                lengths.sizes()==slots.sizes() && pages.dim()==2 &&
+                pages.size(0)==slots.numel() && pages.size(1)<=16384);
+    // Reject duplicate physical slots. Two writers may never own one recurrent state.
+    auto sorted = std::get<0>(slots.sort());
+    auto valid = ((slots>=0)&(slots<m.state_count)&(lengths>=0)).all();
+    if (slots.numel()>1)
+        valid = valid & (sorted.slice(0,1) > sorted.narrow(0,0,slots.numel()-1)).all();
+    at::_assert_async(valid,"Invalid KDA slot or length");
+    m.batch = slots.numel();
+    m.capacity = pages.size(1)*64;
+    m.slots = slots;
+    m.pages = pages;
+    m.lengths = lengths;
+}
+
+void Network::clear(int slot) {
+    auto& m = *impl_;
+    TORCH_CHECK(!m.pending && slot >= 0 && slot < m.state_count);
+    for (auto& l : m.layers) if (l.recurrent) {
+        l.recurrent->state[slot].zero_();
+        l.recurrent->history[slot].zero_();
+    }
+}
+void Network::copy_state(int source, int target) {
+    auto& m = *impl_;
+    TORCH_CHECK(!m.pending && source >= 0 && source < m.state_count &&
+                target >= 0 && target < m.state_count);
+    for (auto& l : m.layers) if (l.recurrent) {
+        l.recurrent->state[target].copy_(l.recurrent->state[source]);
+        l.recurrent->history[target].copy_(l.recurrent->history[source]);
     }
 }
 std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
@@ -311,7 +400,10 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
     int b = m.batch, t = ids.size(1);
     TORCH_CHECK(t > 0 && span >= t && span <= m.capacity && (!verify || t <= 5));
     TORCH_CHECK(!features || m.layers.size() == 93, "Features require all target layers");
-    Tensor positions = m.lengths.unsqueeze(1) + at::arange(t,ids.options());
+    TORCH_CHECK(b*t <= 16384);
+    at::_assert_async((m.lengths <= span-t).all(), "Step exceeds visible span");
+    Tensor positions;
+    if (!m.pool) positions = m.lengths.unsqueeze(1) + at::arange(t,ids.options());
     auto partial = m.embedding.index_select(0,ids.flatten());
     std::vector<Tensor> blocks, taps;
     for (size_t i=0; i<m.layers.size(); ++i) {
@@ -319,8 +411,9 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
         Tensor tap;
         auto normed = l.attention.run(blocks,partial,features && tapped(i) ? &tap : nullptr);
         if (tap.defined()) taps.push_back(tap);
-        auto attention = l.recurrent ? l.recurrent->run(normed,b,t,verify)
-                                     : l.sparse->run(normed,positions,span);
+        auto attention = l.recurrent ? l.recurrent->run(normed,b,t,verify,m.slots,m.chunked)
+            : m.pool ? l.sparse->paged(normed,*m.pool,m.pages,m.lengths,span)
+                     : l.sparse->run(normed,positions,span);
         m.group->reduce(attention);
         if (i % 12 == 0) {
             blocks.push_back(partial);

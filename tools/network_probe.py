@@ -73,7 +73,7 @@ def rollback(net, rank, ids):
     net.forward(chunk, span, verify=True, last_only=False)
     net.commit(torch.tensor(keeps, dtype=torch.int32, device='cuda'))
     actual, _ = net.forward(follow, span)
-    assert net.error().item() == 0 and net.lengths.tolist() == [i + 1 for i in keeps]
+    assert net.error.item() == 0 and net.lengths.tolist() == [i + 1 for i in keeps]
     # Replay in the same shapes with padding masked by cache lengths. Compare
     # to independently reset sequences of exactly each accepted length.
     for i, length in enumerate(keeps):
@@ -124,7 +124,7 @@ def timing(net, group, rank, b, t, iterations, graph):
         e.record()
     torch.cuda.synchronize()
     durations = [s.elapsed_time(e) for s,e in zip(times,times[1:])]
-    ok = bool(torch.isfinite(out[0]).all()) and not net.error().item()
+    ok = bool(torch.isfinite(out[0]).all()) and not net.error.item()
     if not ok or net.lengths.tolist() != [(iterations+2+int(graph))*t] * b:
         raise AssertionError("Invalid state or output in timing loop")
     report(rank, "timing", b=b, t=t, span=span, graph=graph, repeats=iterations,
@@ -170,7 +170,7 @@ def speculate(net, group, rank, ids, args):
         net.commit(keep)
     torch.cuda.synchronize()
     elapsed = time.monotonic() - start
-    assert not net.error().item()
+    assert not net.error.item()
     if not rank:
         trace = torch.stack(rows).tolist()
         counts = [row[5] for row in trace]
@@ -181,6 +181,48 @@ def speculate(net, group, rank, ids, args):
                avg_materialized=statistics.mean(counts), accepted_drafts=sum(counts)-steps,
                proposed=4*steps, keep_hist=[counts.count(x) for x in range(1,6)],
                generated=generated, blocks_keep_bonus=trace)
+    dist.barrier()
+
+
+def paged(net, group, rank, ids, args):
+    """Compare the IPC/DCP8 path with expanded short attention, then cross 2k."""
+    n = ids.size(1)
+    net.reset(1, n+6)
+    ref, _ = net.forward(ids, n)
+    follow = ids[:, :1].contiguous()
+    next_ref, _ = net.forward(follow, n+1)
+    capacity = (max(n+6, args.paged)+63)//64
+    weights = C.Weights(args.model, args.index, rank)
+    net.enable_paged(weights, capacity+4, 3)
+    del weights
+    pages = torch.arange(capacity, 0, -1, dtype=torch.int32, device='cuda').view(1, -1)
+    slots = torch.tensor([2], device='cuda', dtype=torch.int32)
+    lengths = torch.zeros_like(slots)
+    net.select(slots, pages, lengths)
+    out, _ = net.forward(ids, n)
+    net.copy_state(2, 1)
+    net.clear(2)
+    net.select(slots-1, pages, lengths)
+    nxt, _ = net.forward(follow, n+1)
+    def agreement(x, y):
+        return torch.nn.functional.cosine_similarity(x.float().flatten(), y.float().flatten(), 0).item()
+    cos = [agreement(ref, out), agreement(next_ref, nxt)]
+    report(rank, 'dcp8', cosine=cos,
+           ref_top1=[ref.argmax().item(), next_ref.argmax().item()],
+           paged_top1=[out.argmax().item(), nxt.argmax().item()])
+    assert all(c > 0.97 for c in cos) and net.lengths.item() == n+1
+    total = n+1
+    while total < args.paged:
+        steps = min(args.paged-total, 512)
+        data = torch.randint(0, 150000, (1, steps), device="cuda")
+        group.broadcast(data)
+        start = time.monotonic()
+        total += steps
+        logits, _ = net.forward(data, total)
+        torch.cuda.synchronize()
+        report(rank, 'paged_prefill', positions=total, chunk=steps, seconds=time.monotonic()-start)
+        assert torch.isfinite(logits).all() and net.lengths.item() == total
+    assert not net.error.item()
     dist.barrier()
 
 
@@ -198,6 +240,8 @@ def main():
     p.add_argument("--draft-index")
     p.add_argument("--verify-steps", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--paged", type=int, default=0, help="Test DCP8 up to this many positions")
+    p.add_argument("--chunked", action="store_true", help="Use 16-step MMA KDA prefill")
     args = p.parse_args()
     prompt = json.loads(args.input.read_text())["input_ids"]
     if len(prompt) < 6 or len(prompt)+args.generate+5 > 2048 or args.generate < 1:
@@ -210,6 +254,7 @@ def main():
         before = time.monotonic()
         weights = C.Weights(args.model, args.index, rank)
         net = C.Network(weights, group, args.layers)
+        net.chunked(args.chunked)
         del weights
         checkpoint(group, rank, before, "load")
         ids = torch.tensor([prompt], device="cuda")
@@ -221,7 +266,10 @@ def main():
         if args.timing:
             for b,t in [(1,1), (1,5), (48,1), (48,5)]:
                 timing(net, group, rank, b, t, args.timing, args.graph)
+        if args.paged:
+            paged(net, group, rank, ids, args)
         checkpoint(group, rank, before, "finished")
+        dist.barrier()
     dist.destroy_process_group()
 
 

@@ -27,7 +27,10 @@ __device__ float inv_norm(const float* partial, float eps) {
 // three committed tokens, including when the accepted prefix has length 1.
 __device__ bf read_raw(const Arguments& a, int batch, int part, int t, int channel) {
     const int size = a.heads * dim;
-    if (t < 0) return a.history[((offset_t(batch) * 3 + part) * 3 + t + 3) * size + channel];
+    if (t < 0) {
+        const int slot = a.slots ? a.slots[batch] : batch;
+        return a.history[((offset_t(slot) * 3 + part) * 3 + t + 3) * size + channel];
+    }
     const bf* raw = part == 0 ? a.q : part == 1 ? a.k : a.v;
     return raw[(offset_t(batch) * a.steps + t) * size + channel];
 }
@@ -37,7 +40,8 @@ __device__ void advance_history(const Arguments& a, int batch, int head, int ste
     if (threadIdx.x >= 3 * dim) return;
     const int part = threadIdx.x / dim;
     const int channel = head * dim + threadIdx.x % dim;
-    const auto base = (offset_t(batch) * 3 + part) * 3;
+    const int slot = a.slots ? a.slots[batch] : batch;
+    const auto base = (offset_t(slot) * 3 + part) * 3;
     #pragma unroll
     for (int i = 0; i < 3; ++i)
         a.history[(base + i) * a.heads * dim + channel] =
@@ -48,7 +52,8 @@ template<bool Verify>
 __global__ void recurrent(Arguments a) {
     const int id = blockIdx.x, head = id % a.heads, batch = id / a.heads;
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
-    float* base = a.state + offset_t(id) * dim * dim;
+    const int slot = a.slots ? a.slots[batch] : batch;
+    float* base = a.state + (offset_t(slot) * a.heads + head) * dim * dim;
     __shared__ float vectors[3][dim], decay[dim], out[dim], sums[3][4], beta;
     float state[rows][width];
     #pragma unroll
@@ -147,7 +152,8 @@ __global__ void replay(Arguments a, const int* keep, int* invalid) {
     }
     if (!n) return;
     const auto start = (offset_t(batch) * a.steps * a.heads + head) * (3 * dim);
-    float* base = a.state + offset_t(id) * dim * dim;
+    const int slot = a.slots ? a.slots[batch] : batch;
+    float* base = a.state + (offset_t(slot) * a.heads + head) * dim * dim;
     for (int i = threadIdx.x; i < dim * dim; i += blockDim.x) {
         const int row = i / dim, col = i % dim;
         float state = base[i];

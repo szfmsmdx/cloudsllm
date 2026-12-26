@@ -17,6 +17,7 @@ public:
     int rank() const;
     void reduce(at::Tensor& x) const;
     void broadcast(at::Tensor x) const;
+    at::Tensor exchange(const at::Tensor& x) const;
     at::Tensor gather(const at::Tensor& x) const;
 private:
     struct Impl;
@@ -29,7 +30,12 @@ class Network {
 public:
     Network(const Weights& weights, std::shared_ptr<Parallel> group, int layers);
     ~Network();
+    void chunked(bool enable);
     void reset(int batch, int capacity);
+    void enable_paged(const Weights& w, int page_count, int state_count);
+    void select(at::Tensor slots, at::Tensor pages, at::Tensor lengths);
+    void clear(int slot);
+    void copy_state(int source, int target);
     // Returns [B,logit_rows,vocab] logits and optionally [B,T,6,H] DFlash2 features.
     std::pair<at::Tensor,at::Tensor> forward(at::Tensor ids, int span, bool verify,
                                              bool features, bool last_only);

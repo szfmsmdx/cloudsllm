@@ -8,7 +8,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
+#include <sstream>
 #include <string>
 
 namespace cloudsllm {
@@ -17,7 +20,7 @@ constexpr int width = 7168;
 constexpr int local = moe::experts / 2;
 constexpr int inner = moe::intermediate / 4;
 constexpr int chunk = 16;
-constexpr int tile = 240;
+constexpr int tile = moe::max_wide_tokens;
 constexpr int matrix = inner * moe::hidden;
 static_assert(local % chunk == 0);
 
@@ -59,11 +62,42 @@ at::Tensor source(const Weights& w, const std::string& name, int rows, int cols)
                 "Bad MXFP4 tensor: ", name);
     return value;
 }
+
+// Diagnostic replay only. This copy synchronizes the stream, so keep it
+// entirely off the normal path. Emit aggregate counts, never raw routing IDs.
+void profile_routes(int layer, const at::Tensor& global_ids) {
+    auto host = global_ids.cpu().contiguous();
+    const auto* ids = host.const_data_ptr<int64_t>();
+    for (int64_t t = 0; t < host.size(0); t += tile) {
+        const int n = static_cast<int>(std::min<int64_t>(tile, host.size(0) - t));
+        std::array<int, moe::experts> counts{};
+        for (int64_t i = t * moe::topk; i < (t + n) * moe::topk; ++i) ++counts[ids[i]];
+        for (int ep = 0; ep < 2; ++ep) {
+            int active = 0, peak = 0, routes = 0, tiles8 = 0, tiles32 = 0, tiles64 = 0;
+            for (int i = 0; i < local; ++i) {
+                const int count = counts[ep * local + i];
+                active += count > 0;
+                peak = std::max(peak, count);
+                routes += count;
+                tiles8 += (count + 7) / 8;
+                tiles32 += (count + 31) / 32;
+                tiles64 += (count + 63) / 64;
+            }
+            std::ostringstream line;
+            line << "moe_profile layer=" << layer << " tokens=" << n << " ep=" << ep
+                 << " routes=" << routes << " active=" << active << " peak=" << peak
+                 << " tiles8=" << tiles8 << " tiles32=" << tiles32 << " tiles64=" << tiles64 << '\n';
+            std::clog << line.str();
+        }
+    }
+}
 }  // namespace
 
 Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
     TORCH_CHECK(w.rank() >= 0 && w.rank() < 8 && layer >= 1 && layer < 93,
                 "Kimi routed experts require rank 0..7 and zero-based layer 1..92");
+    const auto* profile = std::getenv("CLOUDSLLM_MOE_PROFILE");
+    if (w.rank() == 0 && profile && std::strcmp(profile, "1") == 0) profile_layer_ = layer;
     const int tp = w.rank() % 4;
     const std::string base = "model.layers." + std::to_string(layer) + ".block_sparse_moe.";
     gate_ = w.get(base + "gate.weight").to(at::kFloat);
@@ -128,12 +162,13 @@ at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) 
     // Bias affects the top-k selection only. Normalize over all 16 global IDs
     // before suppressing experts that belong to the other EP group.
     auto ids = std::get<1>((scores + bias_).topk(moe::topk, -1, true, true));
+    if (profile_layer_) profile_routes(profile_layer_, ids);
     auto mixing = scores.gather(1, ids);
     mixing.div_(mixing.sum(1, true));
     ids = at::where((ids >= first_) & (ids < first_ + local), ids - first_, -1).to(at::kInt);
 
     auto x = latent.contiguous();
-    auto plan = at::empty({static_cast<int64_t>(sizeof(moe::RoutingPlan))}, packed_.options());
+    auto plan = at::empty({static_cast<int64_t>(sizeof(moe::WideRoutingPlan))}, packed_.options());
     auto activated = at::empty({capacity, moe::topk, inner}, x.options());
     auto projected = at::empty({capacity, moe::topk, moe::hidden}, gate_.options());
     auto out = at::empty({tokens, moe::hidden}, gate_.options());
@@ -146,8 +181,8 @@ at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) 
             nullptr, reinterpret_cast<__nv_bfloat16*>(activated.data_ptr<at::BFloat16>()),
             projected.data_ptr<float>(), out.data_ptr<float>() + t * moe::hidden,
         };
-        check(moe::run_grouped_tp4(args, n, reinterpret_cast<moe::RoutingPlan*>(plan.data_ptr()),
-                                   stream.stream()));
+        check(moe::run_wide_tp4(args, n, reinterpret_cast<moe::WideRoutingPlan*>(plan.data_ptr()),
+                                stream.stream()));
     }
     return out;
 }

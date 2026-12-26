@@ -51,6 +51,10 @@ def synthetic(kernel, device):
     pieces = [run(part(x, slice(None), slice(t, t + 1)), single) for t in range(steps)]
     compare((torch.cat(pieces, dim=1), single), (y, full), "single-step")
     if not kernel:
+        blocked = state.clone()
+        chunk_y = kda.chunk_reference(x, p, blocked)
+        compare((chunk_y, blocked), (ref_y, oracle), "chunked algebra")
+        torch.testing.assert_close(blocked.memory, oracle.memory, atol=3e-6, rtol=2e-5)
         return
 
     block = part(x, slice(None), slice(0, 5))
@@ -78,6 +82,51 @@ def synthetic(kernel, device):
             torch.testing.assert_close(run(correction, expected), run(correction, pending_state),
                                        atol=0, rtol=0)
     print("Accepted lengths 0..5 plus a replacement token: exact memory, history and output")
+
+    # Scheduler slots may be sparse, permuted and independent of batch shape.
+    slots = torch.tensor([5, 0, 2, 8, 7, 1], dtype=torch.int32, device=device)
+    sparse = kda.State.zeros(9, heads, device)
+    sparse.memory[slots.long()] = state.memory
+    sparse.history[slots.long()] = state.history
+    short = part(x, slice(None), slice(0, 4))
+    reference = state.clone()
+    expected_out = run(short, reference)
+    actual_out, _ = kernel.forward(short, p, sparse, slots=slots)
+    torch.testing.assert_close(actual_out, expected_out, atol=0, rtol=0)
+    block = part(x, slice(None), slice(4, 9))
+    expected_out, a = kernel.forward(block, p, reference, verify=True)
+    actual_out, b = kernel.forward(block, p, sparse, verify=True, slots=slots)
+    torch.testing.assert_close(actual_out, expected_out, atol=0, rtol=0)
+    keep = torch.arange(batch, dtype=torch.int32, device=device)
+    a.commit(keep)
+    b.commit(keep)
+    for large, compact in ((sparse.memory, reference.memory), (sparse.history, reference.history)):
+        torch.testing.assert_close(large[slots.long()], compact, atol=0, rtol=0)
+        assert not large[[3, 4, 6]].count_nonzero().item()
+    print("Permuted state slots: exact outputs, committed rows and untouched inactive rows")
+
+    # Match the scheduler's largest active batch with slots spanning many idle
+    # rows. Include nonzero FP32 states and non-empty QKV history.
+    batch = 48
+    slots = torch.arange(239, 0, -5, dtype=torch.int32, device=device)
+    sparse = kda.State.zeros(240, heads, device)
+    compact = kda.State(rand(batch, heads, 128, 128) * .03,
+                        rand(batch, 3, 3, heads, 128).bfloat16())
+    sparse.memory[slots.long()] = compact.memory
+    sparse.history[slots.long()] = compact.history
+    x = kda.Projected(*(rand(batch, 5, heads, 128).bfloat16() for _ in range(5)),
+                      rand(batch, 5, heads).bfloat16())
+    baseline, a = kernel.forward(x, p, compact, verify=True)
+    actual, b = kernel.forward(x, p, sparse, verify=True, slots=slots)
+    torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+    keep = torch.arange(batch, dtype=torch.int32, device=device) % 6
+    a.commit(keep)
+    b.commit(keep)
+    for pool, rows in ((sparse.memory, compact.memory), (sparse.history, compact.history)):
+        torch.testing.assert_close(pool[slots.long()], rows, atol=0, rtol=0)
+        # Slots 4,9,...,239 were the only live ones.
+        assert not pool.unflatten(0, (-1, 5))[:, :4].count_nonzero().item()
+    print("48 active rows out of 240: exact outputs, commits and inactive rows")
 
 
 def checkpoint(kernel, path, device):

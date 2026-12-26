@@ -13,7 +13,7 @@ HOST := $(COMMON) -fPIC -fopenmp -fvisibility=hidden -I$(PYINC) -I$(TORCH)/inclu
         -I$(TORCH)/include/torch/csrc/api/include -I$(CUDA_HOME)/include -I$(NCCL)/include
 LINK := -L$(TORCH)/lib -L$(NCCL)/lib -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH)/lib:$(NCCL)/lib:$(CUDA_HOME)/lib64 \
         -ltorch_python -ltorch -ltorch_cuda -ltorch_cpu -lc10_cuda -lc10 -lcudart -l:libnccl.so.2
-OBJECTS := $(addprefix $(OUT)/,weights.o draft.o experts.o kda.o moe.o ops.o network.o bindings.o)
+OBJECTS := $(addprefix $(OUT)/,weights.o draft.o experts.o kda.o kda_prefill.o moe.o ops.o dcp.o paged.o network.o scheduler.o server.o bindings.o)
 $(OUT)/_cloudsllm.so: $(OBJECTS)
 	$(CXX) -shared -fopenmp $^ $(LINK) -o $@
 $(OUT)/%.o: src/%.cpp

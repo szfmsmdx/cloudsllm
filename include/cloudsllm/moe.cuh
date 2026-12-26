@@ -58,4 +58,14 @@ struct WideRoutingPlan {
 cudaError_t run_wide_tp4(Arguments args, int tokens, WideRoutingPlan* plan,
                          cudaStream_t stream = nullptr);
 
+// Reorder one or more TP4 experts once, with separate input/output buffers.
+// Sizes are unchanged. Only run_tiled_tp4 consumes this layout.
+cudaError_t prepare_tp4(const std::uint8_t* packed, const std::uint8_t* scales,
+                        std::uint8_t* tiled, std::uint8_t* tiled_scales,
+                        int expert_count, cudaStream_t stream = nullptr);
+cudaError_t run_tiled_tp4(Arguments args, int tokens, WideRoutingPlan* plan,
+                          cudaStream_t stream = nullptr);
+cudaError_t run_panel_tp4(Arguments args, int tokens, WideRoutingPlan* plan,
+                          cudaStream_t stream = nullptr);
+
 }  // namespace cloudsllm::moe

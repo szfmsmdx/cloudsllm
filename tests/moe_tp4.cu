@@ -26,3 +26,16 @@ extern "C" int moe_tp4(const Arguments* args, int tokens, RoutingPlan* plan, cud
 extern "C" int moe_wide(const Arguments* args, int tokens, WideRoutingPlan* plan, cudaStream_t stream) {
     return run_wide_tp4(*args, tokens, plan, stream);
 }
+
+extern "C" int moe_prepare(const Arguments* input, std::uint8_t* dst, std::uint8_t* dst_scales,
+                           cudaStream_t stream) {
+    return prepare_tp4(input->packed, input->scales, dst, dst_scales, experts / 2, stream);
+}
+
+extern "C" int moe_tiled(const Arguments* args, int tokens, WideRoutingPlan* plan, cudaStream_t stream) {
+    return run_tiled_tp4(*args, tokens, plan, stream);
+}
+
+extern "C" int moe_panel(const Arguments* args, int tokens, WideRoutingPlan* plan, cudaStream_t stream) {
+    return run_panel_tp4(*args, tokens, plan, stream);
+}

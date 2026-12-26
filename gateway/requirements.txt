@@ -1,0 +1,4 @@
+aiohttp==3.13.5
+orjson==3.11.9
+tiktoken==0.14.0
+transformers==5.24.1

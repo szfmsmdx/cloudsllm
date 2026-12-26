@@ -93,6 +93,29 @@ def sampler_test(device):
     print(f"{device} sampler: block recovery, top-p ties and {batch} scalar cases passed")
 
 
+def marginal_test():
+    # Known independent target and draft models. The first output of each
+    # block is either an accepted proposal or a correction; its distribution
+    # must recover the truncated target even under strong draft disagreement.
+    count = 65536
+    rng = torch.Generator().manual_seed(707)
+    p = torch.tensor([.70, .22, .06, .02])
+    q = torch.tensor([.15, .65, .18, .02])
+    ids = torch.arange(4).expand(count, 4, 4)
+    path = torch.multinomial(q, count * 4, replacement=True, generator=rng).view(count, 4)
+    keep, bonus = native.verify_block(p.log().expand(count, 5, 4), path, ids,
+                                      q.expand_as(ids), torch.rand(count, 5, generator=rng))
+    first = torch.where(keep > 1, path[:, 0], bonus)
+    probs = torch.bincount(first, minlength=4).float() / count
+    expected = p.clone()
+    expected[-1] = 0
+    expected /= expected.sum()
+    torch.testing.assert_close(probs, expected, rtol=0, atol=0.009)
+    assert probs[-1].item() == 0
+    print(f"{count} independent sampled blocks: maximum first-token frequency error "
+          f"{(probs-expected).abs().max().item():.6f}")
+
+
 def native_draft_test(args):
     # Execute both implementations against identical real parameters and
     # synthetic AttnRes features. Retain only one copy of the 2 target matrices.
@@ -110,7 +133,8 @@ def native_draft_test(args):
     embedding, head = model.embedding, model.lm_head
     del model, cache
     weights = native.Weights(str(args.draft), str(args.index), 0)
-    decoder = native.Draft(weights, embedding, head, 2)
+    decoder = native.Draft(weights, embedding, head, 4)
+    decoder.select(torch.tensor([3, 1], dtype=torch.int32, device="cuda"))
 
     def check(reference):
         actual = decoder.propose(anchor, coins)
@@ -120,13 +144,19 @@ def native_draft_test(args):
 
     decoder.append(x, counts)
     check(first)
+    decoder.copy_state(3, 0)
+    decoder.copy_state(1, 2)
+    decoder.clear(3)
+    decoder.clear(1)
+    decoder.select(torch.tensor([0, 2], device="cuda"))
+    check(first)
     decoder.append(x[:, :5], keep)
     check(second)
     decoder.reset()
     decoder.append(x, counts)
     check(first)
     torch.cuda.synchronize()
-    print("Real five-layer native draft matched eager reference for prefill, append and reset. "
+    print("Real five-layer native draft matched eager reference for prefill, slot copy, append and reset. "
           f"Peak allocated {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB.")
 
 
@@ -141,6 +171,7 @@ if __name__ == "__main__":
     torch.manual_seed(492)
     torch.set_num_threads(2)
     sampler_test("cpu")
+    marginal_test()
     if args.draft:
         sampler_test("cuda")
         native_draft_test(args)

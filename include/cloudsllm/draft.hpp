@@ -23,6 +23,9 @@ public:
     void append(const at::Tensor& features, const at::Tensor& counts);
     // Anchor [B] int32/int64 is not in the cache. Uniforms [B,4] FP32.
     DraftProposal propose(const at::Tensor& anchor, const at::Tensor& uniforms) const;
+    void select(at::Tensor slots);
+    void clear(int slot);
+    void copy_state(int source, int target);
     void reset();  // Invalidate all sequences.
 private:
     struct Impl;

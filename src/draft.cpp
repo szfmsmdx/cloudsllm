@@ -128,7 +128,7 @@ struct Layer {
 struct Draft::Impl {
     int batch;
     Tensor embed, head, fc, hidden_norm, norm, projection, predecessor, successor;
-    Tensor freq, storage, lengths;
+    Tensor freq, storage, lengths, slots;
     std::array<Layer, 5> layers;
 };
 
@@ -182,55 +182,87 @@ Draft::Draft(const Weights& w, const Tensor& embed, const Tensor& head, int batc
     m.freq = frequencies(embed.device());
     m.storage = at::zeros({5, batch, window, kv_dim}, embed.options().dtype(at::kByte));
     m.lengths = at::zeros({batch}, embed.options().dtype(at::kLong));
+    m.slots = at::arange(batch, m.lengths.options());
 }
 
 void Draft::reset() { impl_->lengths.zero_(); }
 
+void Draft::select(Tensor slots) {
+    auto& m = *impl_;
+    TORCH_CHECK(slots.dim() == 1 && slots.size(0) > 0 && slots.size(0) <= m.lengths.numel());
+    check_ids(slots, {slots.size(0)}, m.embed.device());
+    auto sorted = std::get<0>(slots.sort());
+    auto legal = ((slots >= 0) & (slots < m.lengths.numel())).all();
+    if (slots.numel() > 1)
+        legal = legal & (sorted.slice(0,1) > sorted.narrow(0,0,slots.numel()-1)).all();
+    at::_assert_async(legal, "Invalid draft slots");
+    m.slots = slots.to(at::kLong);
+    m.batch = slots.numel();
+}
+
+void Draft::clear(int slot) {
+    auto& m = *impl_;
+    TORCH_CHECK(slot >= 0 && slot < m.lengths.numel());
+    m.lengths[slot].zero_();
+}
+
+void Draft::copy_state(int source, int target) {
+    auto& m = *impl_;
+    TORCH_CHECK(source >= 0 && source < m.lengths.numel() &&
+                target >= 0 && target < m.lengths.numel());
+    m.lengths[target].copy_(m.lengths[source]);
+    m.storage.select(1,target).copy_(m.storage.select(1,source));
+}
+
 void Draft::append(const Tensor& features, const Tensor& counts) {
     auto& m = *impl_;
+    auto lengths = m.lengths.index_select(0,m.slots);
     const auto steps = features.size(1);
     TORCH_CHECK(features.sizes() == at::IntArrayRef({m.batch, steps, 6, hidden}) &&
                 features.scalar_type() == at::kBFloat16 && features.device() == m.embed.device(),
                 "Expected BF16 AttnRes features [B,T,6,7168]");
     check_ids(counts, {m.batch}, m.embed.device());
-    at::_assert_async(((counts >= 0) & (counts <= steps) & (m.lengths + counts <= context)).all(),
+    at::_assert_async(((counts >= 0) & (counts <= steps) & (lengths + counts <= context)).all(),
                       "Invalid target feature count");
     if (!steps) return;
     const auto n = std::min<int64_t>(steps, window);
     auto offsets = (counts.to(at::kLong) - n).clamp_min(0).unsqueeze(1)
-                   + at::arange(n, m.lengths.options());
+                   + at::arange(n, lengths.options());
     auto data = steps > window
         ? features.gather(1, offsets.view({m.batch, n, 1, 1}).expand({-1, -1, 6, hidden}))
         : features;
-    auto positions = m.lengths.unsqueeze(1) + offsets;
-    auto slots = positions.remainder(window).unsqueeze(-1).expand({-1, -1, kv_dim});
+    auto positions = lengths.unsqueeze(1) + offsets;
+    auto slots = (positions.remainder(window) + m.slots.unsqueeze(1)*window).flatten();
     auto valid = (offsets < counts.unsqueeze(1)).unsqueeze(-1);
     Rotation rotation(positions.to(at::kFloat).unsqueeze(-1) * m.freq);
     auto z = rms(at::linear(data.flatten(2), m.fc), m.hidden_norm);
     for (int i = 0; i < 5; ++i) {
-        auto layer_cache = m.storage[i];
+        auto layer_cache = m.storage[i].view({-1,kv_dim});
         auto rows = m.layers[i].kv(z, rotation);
-        layer_cache.scatter_(1, slots, at::where(valid, rows, layer_cache.gather(1, slots)));
+        auto old = layer_cache.index_select(0,slots).view_as(rows);
+        layer_cache.index_copy_(0,slots,at::where(valid,rows,old).view({-1,kv_dim}));
     }
-    m.lengths.add_(counts);
+    m.lengths.index_copy_(0,m.slots,lengths+counts);
 }
 
 DraftProposal Draft::propose(const Tensor& anchor, const Tensor& uniforms) const {
     const auto& m = *impl_;
+    auto lengths = m.lengths.index_select(0,m.slots);
     check_ids(anchor, {m.batch}, m.embed.device());
     check_uniforms(uniforms, {m.batch, proposals}, m.embed.device());
-    at::_assert_async(((anchor >= 0) & (anchor < vocab) & (m.lengths + width <= context)).all(),
+    at::_assert_async(((anchor >= 0) & (anchor < vocab) & (lengths + width <= context)).all(),
                       "Invalid anchor or context");
     auto masks = at::full({m.batch, proposals}, mask_id, anchor.options());
     auto x = at::embedding(m.embed, at::cat({anchor.unsqueeze(1), masks}, 1));
-    auto positions = m.lengths.unsqueeze(1) + at::arange(width, m.lengths.options());
+    auto positions = lengths.unsqueeze(1) + at::arange(width, lengths.options());
     Rotation rotation(positions.to(at::kFloat).unsqueeze(-1) * m.freq);
-    auto last = m.lengths.unsqueeze(1) - 1;
-    auto old = last - (last - at::arange(window, m.lengths.options())).remainder(window);
+    auto last = lengths.unsqueeze(1) - 1;
+    auto old = last - (last - at::arange(window, lengths.options())).remainder(window);
     auto keys = at::cat({old, positions}, 1).unsqueeze(1);
     auto distance = positions.unsqueeze(-1) - keys;
     auto visible = (keys >= 0) & (distance >= 0) & (distance < window);
-    for (int i = 0; i < 5; ++i) x = m.layers[i].forward(x, m.storage[i], visible, rotation);
+    for (int i = 0; i < 5; ++i) x = m.layers[i].forward(
+        x, m.storage[i].index_select(0,m.slots), visible, rotation);
     auto z = rms(x.narrow(1, 1, proposals), m.norm);
     auto [unary, ids] = at::linear(z, m.head).topk(candidates, -1);
     auto projected = at::linear(z, m.projection);

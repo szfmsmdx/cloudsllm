@@ -1,3 +1,4 @@
+#include "cloudsllm/server.hpp"
 #include "cloudsllm/draft.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/weights.hpp"
@@ -20,6 +21,9 @@ PYBIND11_MODULE(_cloudsllm, m) {
              py::arg("parts")=8,py::arg("part")=-1,Unlock());
     py::class_<Draft>(m,"Draft")
         .def(py::init<const Weights&,const at::Tensor&,const at::Tensor&,int>(),Unlock())
+        .def("select",&Draft::select,Unlock())
+        .def("clear",&Draft::clear,Unlock())
+        .def("copy_state",&Draft::copy_state,Unlock())
         .def("reset",&Draft::reset,Unlock())
         .def("append",&Draft::append,Unlock())
         .def("propose",&Draft::propose,Unlock());
@@ -27,6 +31,11 @@ PYBIND11_MODULE(_cloudsllm, m) {
     m.def("verify_block",&verify_block,Unlock());
     py::class_<Network>(m,"Network")
         .def(py::init<const Weights&,std::shared_ptr<Parallel>,int>(),Unlock())
+        .def("chunked",&Network::chunked)
+        .def("enable_paged",&Network::enable_paged,Unlock())
+        .def("select",&Network::select,Unlock())
+        .def("clear",&Network::clear,Unlock())
+        .def("copy_state",&Network::copy_state,Unlock())
         .def("reset",&Network::reset,Unlock())
         .def("forward",&Network::forward,py::arg("ids"),py::arg("span"),
              py::arg("verify")=false,py::arg("features")=false,py::arg("last_only")=true,Unlock())
@@ -35,4 +44,9 @@ PYBIND11_MODULE(_cloudsllm, m) {
         .def_property_readonly("error",&Network::error)
         .def_property_readonly("embedding",&Network::embed)
         .def_property_readonly("head",&Network::head);
+    m.def("serve",[](Network& network, Draft* draft, Parallel& group,
+                     int pages, int states, int active, int chunk, int interval,
+                     int seed, const std::string& socket) {
+        serve(network,draft,group,{pages,states,active,chunk,interval,seed,socket});
+    },Unlock());
 }

@@ -16,6 +16,7 @@ struct Experts {
 
 private:
     int first_;
+    int profile_layer_ = 0;
     at::Tensor gate_, bias_, packed_, scales_;
 };
 
