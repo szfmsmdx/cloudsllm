@@ -69,6 +69,13 @@ std::string Statistics::prometheus() const {
     metric("ttft_seconds_sum",ttft_us.load()/1e6);
     metric("ttft_seconds_count",first_tokens.load());
     metric("evictions_total",evictions.load());
+    metric("host_pages_written_total",host_writes.load());
+    metric("host_pages_read_total",host_reads.load());
+    metric("host_io_seconds_total",host_io_us.load()/1e6);
+    metric("host_checkpoints_saved_total",checkpoint_saves.load());
+    metric("host_checkpoints_loaded_total",checkpoint_loads.load());
+    metric("snapshot_count",snapshot_count.load());
+    metric("snapshot_evictions_total",snapshot_evictions.load());
     metric("prefill_passes_total",prefill_passes.load());
     metric("prefill_rows_total",prefill_requests.load());
     metric("decode_passes_total",decode_passes.load());

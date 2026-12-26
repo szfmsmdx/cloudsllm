@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 
+namespace at { class Tensor; }
 namespace cloudsllm::timing {
 
 // Each mark attributes the preceding interval to the named stage. All events
@@ -25,6 +26,8 @@ private:
 };
 extern thread_local Meter::Impl* active;
 void record(Meter::Impl&,Stage);
+void sample_bounds(const at::Tensor& lengths);
+void sample_routes(const at::Tensor& indices);
 inline void mark(Stage stage) {
     if (active) record(*active,stage);
 }

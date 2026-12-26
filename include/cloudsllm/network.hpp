@@ -35,6 +35,7 @@ public:
     void enable_paged(const Weights& w, int page_count, int state_count);
     void select(at::Tensor slots, at::Tensor pages, at::Tensor lengths);
     void clear(int slot);
+    void transfer(const at::Tensor& pages,int host_pages,bool restore);
     void copy_state(int source, int target);
     // Returns [B,logit_rows,vocab] logits and optionally [B,T,6,H] DFlash2 features.
     std::pair<at::Tensor,at::Tensor> forward(at::Tensor ids, int span, bool verify,
@@ -45,6 +46,8 @@ public:
     at::Tensor embed() const;
     at::Tensor head() const;
 private:
+    friend class Checkpoints;
+    void checkpoint(int slot,unsigned char* host,bool load);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -1,5 +1,8 @@
 #include "cloudsllm/draft.hpp"
 #include "cloudsllm/nucleus.hpp"
+#include "cloudsllm/checkpoint.hpp"
+#include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
 #include <cstdlib>
 #include <cstring>
 #include "cloudsllm/weights.hpp"
@@ -207,6 +210,22 @@ void Draft::clear(int slot) {
     auto& m = *impl_;
     TORCH_CHECK(slot >= 0 && slot < m.lengths.numel());
     m.lengths[slot].zero_();
+}
+
+void Draft::checkpoint(int slot,unsigned char* host,bool load) {
+    auto& m=*impl_;
+    TORCH_CHECK(slot>=0 && slot<m.lengths.numel() && m.storage.is_contiguous());
+    constexpr size_t pitch=window*kv_dim;
+    static_assert(Checkpoints::draft_bytes==pitch*5+sizeof(int64_t));
+    auto stride=m.lengths.numel()*pitch;
+    auto stream=c10::cuda::getCurrentCUDAStream().stream();
+    auto direction=load?cudaMemcpyHostToDevice:cudaMemcpyDeviceToHost;
+    auto* gpu=m.storage.data_ptr<uint8_t>()+slot*pitch;
+    C10_CUDA_CHECK(cudaMemcpy2DAsync(load?gpu:host,load?stride:pitch,
+                                   load?host:gpu,load?pitch:stride,pitch,5,direction,stream));
+    void* len=m.lengths.data_ptr<int64_t>()+slot;
+    void* cpu=host+5*pitch;
+    C10_CUDA_CHECK(cudaMemcpyAsync(load?len:cpu,load?cpu:len,sizeof(int64_t),direction,stream));
 }
 
 void Draft::copy_state(int source, int target) {

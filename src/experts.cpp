@@ -187,6 +187,7 @@ at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) 
     // Bias affects the top-k selection only. Normalize over all 16 global IDs
     // before suppressing experts that belong to the other EP group.
     auto ids = std::get<1>((scores + bias_).topk(moe::topk, -1, true, true));
+    if (timing::active) timing::sample_routes(ids);
     if (profile_layer_) profile_routes(profile_layer_, ids,step);
     auto mixing = scores.gather(1, ids);
     mixing.div_(mixing.sum(1, true));

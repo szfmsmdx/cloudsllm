@@ -28,6 +28,8 @@ public:
     void copy_state(int source, int target);
     void reset();  // Invalidate all sequences.
 private:
+    friend class Checkpoints;
+    void checkpoint(int slot,unsigned char* host,bool load);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

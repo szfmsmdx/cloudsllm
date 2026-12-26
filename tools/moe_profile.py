@@ -23,7 +23,7 @@ def observations(lines):
             routes, active, peak, t8, t32, t64 = (row[k] for k in FIELDS)
         except (KeyError, ValueError) as error:
             raise ValueError(f"Malformed MoE record on line {number}") from error
-        if not (1 <= layer <= 92 and 1 <= n <= 2048 and 0 <= peak <= n
+        if not (1 <= layer <= 92 and 1 <= n <= 4096 and 0 <= peak <= n
                 and 0 <= active <= 448 and active <= t64 <= t32 <= t8 <= routes
                 and peak <= routes <= peak * active):
             raise ValueError(f"Invalid MoE counts on line {number}")

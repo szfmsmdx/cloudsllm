@@ -2,6 +2,8 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <array>
+#include <ATen/ATen.h>
+#include <bitset>
 #include <deque>
 #include <iostream>
 #include <sstream>
@@ -20,6 +22,30 @@ struct Point {
 };
 struct Trace {
     std::vector<Point> events;
+    std::vector<at::Tensor> routes;
+    at::Tensor lengths;
+    std::pair<int,int> volume() {
+        // Deferred snapshot outside the timed interval. Keep one handle to
+        // the pre-existing top-k IDs per layer, and never export raw IDs.
+        TORCH_CHECK(routes.size()==92);
+        auto all=at::stack(routes).cpu().contiguous();
+        routes.clear();
+        auto* ids=all.const_data_ptr<int64_t>();
+        int assignments=0,experts=0;
+        for (int l=0;l<92;++l) {
+            std::bitset<448> seen[2];
+            int count[2]={};
+            for (int i=0;i<batch*steps*16;++i) {
+                int id=*ids++;
+                TORCH_CHECK(id>=0 && id<896);
+                ++count[id/448];
+                seen[id/448].set(id%448);
+            }
+            assignments+=std::max(count[0],count[1]);
+            experts+=std::max(seen[0].count(),seen[1].count());
+        }
+        return {experts,assignments};
+    }
     size_t count=0;
     Counter* counter=nullptr;
     const char* phase=nullptr;
@@ -57,7 +83,23 @@ struct Trace {
         std::ostringstream line;
         line<<"gpu_pass {\"phase\":\""<<phase<<"\",\"batch\":"<<batch
             <<",\"steps\":"<<steps<<",\"span\":"<<span<<",\"visible\":"<<visible
-            <<",\"total_ms\":"<<total<<",\"stage_ms\":{";
+            <<",\"total_ms\":"<<total;
+        if (lengths.defined()) {
+            auto lens=lengths.cpu();
+            auto* start=lens.const_data_ptr<int>();
+            int64_t positions=0;
+            for (int j=0;j<batch;++j)
+                for (int i=1;i<=steps;++i)
+                    positions+=std::max(2048,((start[j]+i+63)/64)*64);
+            positions+=((8-(steps*batch)%8)%8)*2048;
+            line<<",\"pushed_positions\":"<<positions;
+            lengths=at::Tensor();
+        }
+        if (!routes.empty()) {
+            auto [experts,assignments]=volume();
+            line<<",\"critical_experts\":"<<experts<<",\"critical_routes\":"<<assignments;
+        }
+        line<<",\"stage_ms\":{";
         for (size_t i=0;i<names.size();++i)
             line<<(i?",\"":"\"")<<names[i]<<"\":"<<sums[i];
         line<<"}}\n";
@@ -73,6 +115,12 @@ struct Meter::Impl {
 };
 Meter::Meter(bool detailed) : impl_(std::make_unique<Impl>()) { impl_->detailed=detailed; }
 Meter::~Meter() { if (active==impl_.get()) active=nullptr; }
+void sample_bounds(const at::Tensor& lengths) {
+    if (active) active->pending.back()->lengths=lengths.clone();
+}
+void sample_routes(const at::Tensor& indices) {
+    if (active) active->pending.back()->routes.push_back(indices);
+}
 void record(Meter::Impl& m,Stage stage) { m.pending.back()->push(stage); }
 void Meter::start(int batch,int steps,int span,int64_t visible,const char* phase,Counter& counter) {
     auto& m=*impl_;

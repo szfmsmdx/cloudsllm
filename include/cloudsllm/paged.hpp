@@ -13,6 +13,7 @@ class PagedPool {
 public:
     PagedPool(int page_count, int layers, std::shared_ptr<Parallel> group);
     ~PagedPool();
+    void transfer(const at::Tensor& pages,int host_pages,bool restore);
     struct Impl;
     Impl& data() const { return *impl_; }
 private:

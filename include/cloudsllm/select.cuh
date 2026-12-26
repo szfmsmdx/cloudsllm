@@ -15,4 +15,12 @@ extern "C" std::size_t cloudsllm_select_workspace(int queries, int local_span);
 extern "C" cudaError_t cloudsllm_select(const float* scores, int queries, int local_span,
                                        int64_t* selected, void* workspace, std::size_t bytes,
                                        cudaStream_t stream);
+// Destination panels are disjoint by sender. Reuse is fenced between
+// layers by the output exchange. Synchronize senders before selection.
+struct ScorePeers { float* data[ranks]; };
+extern "C" cudaError_t cloudsllm_push_scores(Layout map,const float* local,
+                                             ScorePeers peers,cudaStream_t stream);
+extern "C" cudaError_t cloudsllm_select_rows(Layout map,const float* scores,int queries,
+                                             int64_t* selected,void* workspace,std::size_t bytes,
+                                             cudaStream_t stream);
 } // namespace cloudsllm::dcp

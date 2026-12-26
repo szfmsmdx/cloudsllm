@@ -10,6 +10,12 @@ from pathlib import Path
 import statistics
 import torch
 
+from dcp_check import Layout, I, P
+
+
+class Peers(ct.Structure):
+    _fields_ = [("data", P * 8)]
+
 K = 2048
 
 
@@ -23,6 +29,12 @@ class Selector:
         self.select.argtypes = [ct.c_void_p, ct.c_int, ct.c_int, ct.c_void_p,
                                 ct.c_void_p, ct.c_size_t, ct.c_void_p]
         self.select.restype = ct.c_int
+        self.push = lib.cloudsllm_push_scores
+        self.push.argtypes = [Layout, P, Peers, P]
+        self.push.restype = I
+        self.rows = lib.cloudsllm_select_rows
+        self.rows.argtypes = [Layout, P, I, P, P, ct.c_size_t, P]
+        self.rows.restype = I
 
     def __call__(self, values):
         p, n, span = values.shape
@@ -58,6 +70,36 @@ def verify(values, got):
 
 def logical(ids, span):
     return torch.where(ids < 0, -1, ids // span + (ids % span)*8)
+
+
+def check_ragged(selector):
+    # Simulate eight peers on one device. Poison the unwritten tail with
+    # +inf. Padded queries and short prompts must never read these addresses.
+    for b, t, width in [(3, 5, 512), (17, 5, 8200), (2, 64, 4096), (1, 5, 131072)]:
+        n = (b*t+7)//8
+        lengths = torch.linspace(0, width*8-t, b, device="cuda", dtype=torch.int32)
+        lengths[-1] = width*8-t
+        order = torch.arange(8*n, device="cuda")
+        end = lengths[(order//t).clamp_max(b-1)] + order%t
+        end.masked_fill_(order >= b*t, -1)
+        scores = torch.randn(8, 8*n, width, device="cuda").mul_(5).round_()
+        recv = torch.full((8, 8, n, width), torch.inf, device="cuda")
+        peers = Peers((P*8)(*(x.data_ptr() for x in recv)))
+        stream = torch.cuda.current_stream().cuda_stream
+        layouts = [Layout(None, lengths.data_ptr(), width//8, b, t, 0, width, r) for r in range(8)]
+        for r in range(8):
+            pos = torch.arange(width, device="cuda")*8+r
+            scores[r].masked_fill_(pos[None, :] > end[:, None], -torch.inf)
+            assert selector.push(layouts[r], scores[r].data_ptr(), peers, stream) == 0
+        for r in range(8):
+            expected = selector(scores[:, r*n:(r+1)*n].contiguous())
+            actual = torch.empty_like(expected)
+            size = selector.space(n, width)
+            scratch = torch.empty(size, dtype=torch.uint8, device="cuda")
+            assert selector.rows(layouts[r], recv[r].data_ptr(), n, actual.data_ptr(),
+                                 scratch.data_ptr(), size, stream) == 0
+            torch.testing.assert_close(actual, expected)
+        print(f"bounded selector passed B={b} T={t} span={width*8}", flush=True)
 
 
 def correctness(selector):
@@ -111,6 +153,7 @@ def main():
     assert all(sel.space(*shape) == 0 for shape in ((0, 256), (1, 257), (1, 131080), (2049, 256)))
     with torch.cuda.stream(torch.cuda.Stream()):
         correctness(sel)
+        check_ragged(sel)
         if args.bench:
             for rows, span in ((1, 4096), (30, 4096), (30, 32768), (30, 131072),
                                (256, 4096), (256, 32768), (128, 131072)):

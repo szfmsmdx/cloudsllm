@@ -1,5 +1,6 @@
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/reduce.hpp"
+#include "cloudsllm/checkpoint.hpp"
 #include <cstdlib>
 #include "cloudsllm/paged.hpp"
 #include "cloudsllm/experts.hpp"
@@ -390,6 +391,11 @@ void Network::select(Tensor slots, Tensor pages, Tensor lengths) {
     m.lengths = lengths;
 }
 
+void Network::transfer(const Tensor& pages,int host_pages,bool restore) {
+    TORCH_CHECK(impl_->pool && !impl_->pending);
+    impl_->pool->transfer(pages,host_pages,restore);
+}
+
 void Network::clear(int slot) {
     auto& m = *impl_;
     TORCH_CHECK(!m.pending && slot >= 0 && slot < m.state_count);
@@ -398,6 +404,25 @@ void Network::clear(int slot) {
         l.recurrent->history[slot].zero_();
     }
 }
+void Network::checkpoint(int slot,unsigned char* host,bool load) {
+    auto& m=*impl_;
+    TORCH_CHECK(!m.pending && m.layers.size()==93 && slot>=0 && slot<m.state_count);
+    size_t offset=0;
+    auto move=[&](Tensor& tensor) {
+        auto row=tensor[slot];
+        TORCH_CHECK(row.is_contiguous() && offset+row.nbytes()<=Checkpoints::target_bytes);
+        void *cpu=host+offset,*gpu=row.mutable_data_ptr();
+        C10_CUDA_CHECK(cudaMemcpyAsync(load?gpu:cpu,load?cpu:gpu,row.nbytes(),
+                      load?cudaMemcpyHostToDevice:cudaMemcpyDeviceToHost,stream()));
+        offset+=row.nbytes();
+    };
+    for (auto& layer:m.layers) if (layer.recurrent) {
+        move(layer.recurrent->state);
+        move(layer.recurrent->history);
+    }
+    TORCH_CHECK(offset==Checkpoints::target_bytes);
+}
+
 void Network::copy_state(int source, int target) {
     auto& m = *impl_;
     TORCH_CHECK(!m.pending && source >= 0 && source < m.state_count &&

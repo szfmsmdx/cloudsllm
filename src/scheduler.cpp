@@ -1,5 +1,7 @@
 #include "cloudsllm/server.hpp"
 #include "cloudsllm/prefix.hpp"
+#include "cloudsllm/residency.hpp"
+#include "cloudsllm/checkpoint.hpp"
 #include "cloudsllm/schedule.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/draft.hpp"
@@ -20,7 +22,7 @@ using at::Tensor;
 using Sequence = PagePool::Sequence;
 constexpr int block = 5;
 
-enum class Op : int { clear=1, clone, prefill, verify, single };
+enum class Op : int { clear=1, clone, prefill, verify, single, evict, restore };
 struct Command {
     Op op;
     int batch, steps, span, arg;
@@ -36,12 +38,14 @@ struct HostStep {
         lengths.push_back(start);
         span=std::max(span,start+steps);
     }
-    void table(const Sequence& s) {
+    void table(const Sequence& s,const Residency& storage) {
         int columns=(span+63)/64;
         size_t end=pages.size()+columns;
         auto source=s.pages();
         if (source.size()>size_t(columns)) throw std::logic_error("Page table overflow");
-        pages.insert(pages.end(),source.begin(),source.end());
+        if (storage.enabled()) {
+            for (auto id:source) pages.push_back(storage.frame(id));
+        } else pages.insert(pages.end(),source.begin(),source.end());
         pages.resize(end,-1);
     }
 };
@@ -60,6 +64,8 @@ class Team {
     bool lead_;
     at::TensorOptions opts_;
     Verify verifier_;
+    Checkpoints checkpoints_;
+    int states_;
     timing::Meter timer_;
     Statistics* stats_=nullptr;
 public:
@@ -67,24 +73,55 @@ public:
         : net_(net),draft_(draft),group_(group),lead_(group.rank()==0),
           opts_(at::TensorOptions().device(at::kCUDA,group.rank()).dtype(at::kInt)),
           verifier_(net,draft,group,cfg.distributed,cfg.graphs),
+          checkpoints_(net,draft,cfg.host_checkpoints),states_(cfg.states),
           timer_(lead_ && !cfg.graphs && std::getenv("CLOUDSLLM_TIMELINE") &&
                  std::string_view(std::getenv("CLOUDSLLM_TIMELINE"))=="1") {}
 
     void monitor(Statistics& stats) { stats_=&stats; }
 
-    std::vector<Result> call(Command cmd, const HostStep* h=nullptr) {
+    std::vector<Result> call(Command cmd,const HostStep* h=nullptr,
+                             std::span<const Residency::Copy> moves={}) {
         auto head = lead_ ? at::from_blob(&cmd,{5},at::kInt).to(opts_) : at::empty({5},opts_);
         group_.broadcast(head);
         if (lead_) timer_.poll();
         if (!lead_) std::memcpy(&cmd,head.cpu().const_data_ptr(),sizeof(cmd));
+        if (cmd.op==Op::evict || cmd.op==Op::restore) {
+            static_assert(sizeof(Residency::Copy)==2*sizeof(int));
+            auto list=at::empty({cmd.batch,2},opts_);
+            Tensor host;
+            if (lead_) {
+                TORCH_CHECK(int(moves.size())==cmd.batch);
+                host=at::empty({cmd.batch,2},at::TensorOptions().device(at::kCPU).dtype(at::kInt));
+                std::memcpy(host.data_ptr(),moves.data(),moves.size_bytes());
+                timer_.start(cmd.batch,0,cmd.span,0,cmd.op==Op::evict?"evict":"restore",stats_->host_io_us);
+                list.copy_(host);
+            }
+            group_.broadcast(list);
+            if (!lead_) host=list.cpu();
+            net_.transfer(host,cmd.span,cmd.op==Op::restore);
+            if (lead_) timer_.stop();
+            return {};
+        }
         if (cmd.op==Op::clear) {
             net_.clear(cmd.arg);
             if (draft_) draft_->clear(cmd.arg);
             return {};
         }
         if (cmd.op==Op::clone) {
-            net_.copy_state(cmd.batch,cmd.arg);
-            if (draft_) draft_->copy_state(cmd.batch,cmd.arg);
+            if (cmd.batch>=states_ || cmd.arg>=states_) {
+                bool restore=cmd.batch>=states_;
+                TORCH_CHECK((cmd.arg>=states_)!=restore);
+                int gpu=restore?cmd.arg:cmd.batch;
+                int host=(restore?cmd.batch:cmd.arg)-states_;
+                checkpoints_.copy(gpu,host,restore);
+                if (lead_) {
+                    if (restore) ++stats_->checkpoint_loads;
+                    else ++stats_->checkpoint_saves;
+                }
+            } else {
+                net_.copy_state(cmd.batch,cmd.arg);
+                if (draft_) draft_->copy_state(cmd.batch,cmd.arg);
+            }
             return {};
         }
         const int b=cmd.batch,t=cmd.steps,cols=(cmd.span+63)/64;
@@ -158,7 +195,7 @@ public:
 
 struct Task {
     std::shared_ptr<Client> client;
-    int slot, anchor=-1;
+    int slot, anchor=-1, parent=-1;
     size_t cached=0;
     bool started=false;
     Sequence sequence;
@@ -177,6 +214,7 @@ uint64_t age(const Client& c) {
 class Scheduler {
     Team& team_;
     const Settings& cfg_;
+    Residency storage_;
     PagePool pool_;
     PrefixCache cache_;
     std::shared_ptr<Statistics> stats_=std::make_shared<Statistics>();
@@ -186,13 +224,31 @@ class Scheduler {
     std::shared_ptr<Client> head_;
     size_t reserved_=0;
     int rounds_=0;
+    void activate(std::span<const PagePool::PageId> ids) {
+        if (!storage_.enabled() || ids.empty()) return;
+        auto transfers=storage_.pin(ids);
+        if (!transfers.evict.empty()) {
+            team_.call({Op::evict,int(transfers.evict.size()),0,storage_.size(),0},nullptr,transfers.evict);
+            stats_->host_writes+=transfers.evict.size();
+        }
+        if (!transfers.restore.empty()) {
+            team_.call({Op::restore,int(transfers.restore.size()),0,storage_.size(),0},nullptr,transfers.restore);
+            stats_->host_reads+=transfers.restore.size();
+        }
+    }
     void ensure(Task& t,int n) {
+        auto old=t.sequence.pages().size();
         while (!t.sequence.reserve(n)) {
             if (!cache_.evict()) throw std::logic_error("Active page budget exceeded");
             ++stats_->evictions;
+            ++stats_->snapshot_evictions;
+            stats_->snapshot_count=cache_.size();
         }
+        activate(t.sequence.pages().subspan(old));
     }
     void remove(Task& t) {
+        storage_.unpin(t.sequence.pages());
+        t.sequence.release();
         reserved_-=t.budget();
         free_.push_back(t.slot);
         if (t.started) --stats_->running;
@@ -225,7 +281,9 @@ class Scheduler {
         if (match) team_.call({Op::clone,match->slot,0,0,slot});
         else team_.call({Op::clear,0,0,0,slot});
         auto seq=match ? std::move(match->pages) : pool_.create();
+        activate(seq.pages());
         active_.emplace_back(std::move(head_),slot,std::move(seq));
+        if (match) active_.back().parent=match->slot;
         reserved_+=cost;
     }
     void emit(Task& t, const Result& result) {
@@ -283,7 +341,7 @@ class Scheduler {
             auto begin=task.client->input.prompt.begin()+info[index].start;
             h.tokens.insert(h.tokens.end(),begin,begin+count);
         }
-        for (auto index : plan.rows) h.table(waiting[index]->sequence);
+        for (auto index : plan.rows) h.table(waiting[index]->sequence,storage_);
         auto outputs=team_.call({Op::prefill,int(plan.rows.size()),count,h.span,plan.final},&h);
         ++stats_->prefill_passes;
         stats_->prefill_requests+=plan.rows.size();
@@ -296,9 +354,12 @@ class Scheduler {
             int end=info[index].start+count;
             if (end==info[index].boundary()) {
                 auto tokens=std::span<const Word>(task.client->input.prompt);
-                cache_.save(tokens.first(end),seq,[&](int snapshot) {
+                auto before=cache_.size();
+                bool saved=cache_.save(tokens.first(end),seq,[&](int snapshot) {
                     team_.call({Op::clone,task.slot,0,0,snapshot});
-                });
+                },task.parent);
+                if (saved && cache_.size()==before) ++stats_->snapshot_evictions;
+                stats_->snapshot_count=cache_.size();
             }
             if (plan.final) emit(task,outputs.at(i));
         }
@@ -312,7 +373,7 @@ class Scheduler {
             h.add(r->slot,r->sequence,t);
             h.tokens.push_back(r->anchor);
         }
-        for (auto* r:rows) h.table(r->sequence);
+        for (auto* r:rows) h.table(r->sequence,storage_);
         auto outputs=team_.call({verify?Op::verify:Op::single,int(rows.size()),t,h.span,1},&h);
         for (size_t i=0; i<rows.size(); ++i) {
             auto& r=*rows[i];
@@ -328,7 +389,11 @@ class Scheduler {
     }
 public:
     Scheduler(Team& team,const Settings& cfg)
-        : team_(team),cfg_(cfg),pool_(cfg.pages),cache_(cfg.max_active,cfg.states-cfg.max_active),
+        : team_(team),cfg_(cfg),storage_(cfg.pages,
+          ((int64_t(cfg.host_gib)<<30)-int64_t(Checkpoints::slot_bytes)*cfg.host_checkpoints)
+          / Residency::page_bytes),
+          pool_(storage_.size(),storage_.enabled()?&storage_:nullptr),
+          cache_(cfg.max_active,cfg.states-cfg.max_active,cfg.host_checkpoints),
           listener_(cfg.socket,stats_) {
         team_.monitor(*stats_);
         for (int i=cfg.max_active-1;i>=0;--i) free_.push_back(i);
@@ -379,7 +444,11 @@ void serve(Network& net, Draft* draft, Parallel& group, const Settings& cfg) {
     c10::InferenceMode guard;
     TORCH_CHECK(cfg.max_active>=1 && cfg.max_active<=48 && cfg.states>=cfg.max_active &&
                 cfg.states<=240 && cfg.prefill_chunk>0 && cfg.prefill_chunk<=16384 &&
-                cfg.decode_interval>0 && cfg.prefill_batch>=1 && cfg.prefill_batch<=48 && cfg.pages>=1);
+                cfg.decode_interval>0 && cfg.prefill_batch>=1 && cfg.prefill_batch<=48 && cfg.pages>=1 &&
+                cfg.host_gib>=0 && cfg.host_gib<=230 && cfg.host_checkpoints>=0 &&
+                cfg.host_checkpoints<=2048 && (!cfg.host_checkpoints ||
+                (int64_t(cfg.host_gib)<<30)>=int64_t(Checkpoints::slot_bytes)*cfg.host_checkpoints+
+                (int64_t(cfg.pages)+1)*Residency::page_bytes));
     Team team(net,draft,group,cfg);
     if (group.rank()==0) Scheduler(team,cfg).loop();
     else for (;;) team.call({});

@@ -20,10 +20,18 @@ class PagePool {
 public:
     using PageId = std::uint32_t;
     static constexpr std::size_t page_tokens = 64;
+    // Optional per-pool observer must outlive all sequences. Only final
+    // release, including speculative tail rollback, invalidates a mapping.
+    struct Observer {
+        virtual void reclaimed(PageId id) noexcept = 0;
+    protected:
+        ~Observer() = default;
+    };
 
 private:
     struct State {
-        explicit State(std::size_t count) {
+        Observer* observer;
+        State(std::size_t count, Observer* o) : observer(o) {
             if (count > std::numeric_limits<PageId>::max()) {
                 throw std::length_error("Too many KV pages");
             }
@@ -145,7 +153,10 @@ public:
             while (pages_.size() > keep) {
                 const auto id = pages_.back();
                 pages_.pop_back();
-                if (--state_->refs[id] == 0) state_->free.push_back(id);
+                if (--state_->refs[id] == 0) {
+                    if (state_->observer) state_->observer->reclaimed(id);
+                    state_->free.push_back(id);
+                }
             }
         }
 
@@ -155,7 +166,8 @@ public:
         std::size_t pending_ = 0;
     };
 
-    explicit PagePool(std::size_t count) : state_(std::make_shared<State>(count)) {}
+    explicit PagePool(std::size_t count, Observer* observer=nullptr)
+        : state_(std::make_shared<State>(count,observer)) {}
     PagePool(const PagePool&) = delete;
     PagePool& operator=(const PagePool&) = delete;
     Sequence create() const { return Sequence(state_); }

@@ -2,6 +2,7 @@
 #include "cloudsllm/page_pool.hpp"
 #include "cloudsllm/wire.hpp"
 #include <list>
+#include <iterator>
 #include <optional>
 
 namespace cloudsllm {
@@ -15,6 +16,7 @@ class PrefixCache {
         std::vector<wire::Word> ids;
         PagePool::Sequence prefix;
         int slot;
+        bool extended=false;
     };
     std::list<Entry> entries_;
     std::vector<int> free_;
@@ -23,10 +25,10 @@ public:
         PagePool::Sequence pages;
         int slot;
     };
-    PrefixCache(int first, int count) {
-        if (first<0 || count<0 || first>240 || count>240-first)
+    PrefixCache(int first, int count,int host_count=0) {
+        if (first<0 || count<0 || first>240 || count>240-first || host_count<0 || host_count>2048)
             throw std::invalid_argument("Invalid checkpoint range");
-        for (int i=count-1; i>=0; --i) free_.push_back(first+i);
+        for (int i=count+host_count-1; i>=0; --i) free_.push_back(first+i);
     }
     std::optional<Hit> lookup(Tokens tokens) {
         auto best = entries_.end();
@@ -35,7 +37,8 @@ public:
             auto n = i->ids.size();
             // Recompute at least the last token to obtain next-token logits.
             if (n <= length || n >= tokens.size()) continue;
-            if (std::equal(i->ids.begin(),i->ids.end(),tokens.begin())) {
+            if (i->ids.back()==tokens[n-1] &&
+                std::equal(i->ids.begin(),i->ids.end(),tokens.begin())) {
                 best=i;
                 length=n;
             }
@@ -46,12 +49,17 @@ public:
     }
     bool evict() {
         if (entries_.empty()) return false;
-        free_.push_back(entries_.back().slot);
-        entries_.pop_back();
+        // Prefer a superseded checkpoint to the only checkpoint of another
+        // session. Retain old versions for forks until pressure exists.
+        auto victim=std::find_if(entries_.rbegin(),entries_.rend(),
+                                 [](const Entry& e) {return e.extended;});
+        auto it=victim==entries_.rend()?std::prev(entries_.end()):std::prev(victim.base());
+        free_.push_back(it->slot);
+        entries_.erase(it);
         return true;
     }
     template<class Copy>
-    bool save(Tokens ids, const PagePool::Sequence& seq, Copy copy) {
+    bool save(Tokens ids, const PagePool::Sequence& seq, Copy copy,int parent=-1) {
         if (ids.empty() || ids.size()%PagePool::page_tokens ||
             ids.size()!=seq.committed_tokens() || seq.reserved_tokens())
             throw std::invalid_argument("Checkpoint must match a complete page boundary");
@@ -59,6 +67,14 @@ public:
             if (i->ids.size()==ids.size() && std::equal(i->ids.begin(),i->ids.end(),ids.begin())) {
                 entries_.splice(entries_.begin(),entries_,i);
                 return false;
+            }
+        }
+        if (parent>=0) {
+            for (auto& old:entries_) if (old.slot==parent) {
+                // That slot may have been recycled since the original lookup.
+                if (old.ids.size()<ids.size() && std::equal(old.ids.begin(),old.ids.end(),ids.begin()))
+                    old.extended=true;
+                break;
             }
         }
         if (free_.empty() && !evict()) return false;

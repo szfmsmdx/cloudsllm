@@ -19,7 +19,27 @@ struct Scratch {
     int* histogram;
     Pair* offsets;
     unsigned* mask;
+    Layout map;
 };
+
+// Round the causal length up by one page, with enough -inf entries to
+// always select 2048 values. Both sender and receiver derive the same bound.
+__device__ int width_for(Layout m,int query) {
+    if (!m.lengths) return m.local_span;
+    int end=query<m.batch*m.steps?m.lengths[query/m.steps]+query%m.steps+1:0;
+    return max(top_k/ranks,((end+63)>>6)*8);
+}
+
+__global__ void push_rows(Layout m,const float* local,ScorePeers peers,int n) {
+    int row=blockIdx.y;
+    int col=(blockIdx.x*blockDim.x+threadIdx.x)*4;
+    int valid=width_for(m,row);
+    if (col>=valid || col>=m.local_span) return;
+    int dest=row/n;
+    auto from=local+size_t(row)*m.local_span+col;
+    auto to=peers.data[dest]+size_t(m.rank*n+(row%n))*m.local_span+col;
+    *reinterpret_cast<float4*>(to)=*reinterpret_cast<const float4*>(from);
+}
 
 __global__ void enumerate_keys(Layout m,int first,int count,int64_t* ids) {
     int row=blockIdx.y, col=blockIdx.x*blockDim.x+threadIdx.x;
@@ -41,10 +61,11 @@ __device__ unsigned ordered(float f) {
 struct Slice {
     const float* data;
     int width,base;
-    __device__ Slice(const float* scores,int span) {
+    __device__ Slice(const float* scores,int span,Layout map) {
         int per=gridDim.x/ranks;
         int peer=blockIdx.x/per, first=(blockIdx.x%per)*tile;
-        width=min(tile,span-first);
+        int valid=width_for(map,int(map.rank*gridDim.y+blockIdx.y));
+        width=min(tile,min(valid,span)-first);
         data=scores+size_t(peer*gridDim.y+blockIdx.y)*span+first;
         base=peer*span+first;
     }
@@ -57,7 +78,8 @@ __global__ void histogram(const float* all,int span,Scratch tmp) {
     int t=threadIdx.x,row=blockIdx.y;
     for (int i=t;i<size;i+=lanes) hist[i]=0;
     auto prior=Shift==21?0u:tmp.cursor[row].prefix;
-    Slice input(all,span);
+    Slice input(all,span,tmp.map);
+    if (input.width<=0) return;
     __syncthreads();
     // local_span is always a multiple of eight.
     #pragma unroll
@@ -113,7 +135,11 @@ __global__ void classify(const float* all,int span,Scratch tmp) {
     int flat=row*gridDim.x+blockIdx.x;
     auto cut=tmp.cursor[row].prefix;
     unsigned above=0,equal=0;
-    Slice input(all,span);
+    Slice input(all,span,tmp.map);
+    if (input.width<=0) {
+        if (!t) tmp.offsets[flat]={0,0};
+        return;
+    }
     #pragma unroll
     for (int pass=0;pass<per_lane/4;++pass) {
         int j=(pass*lanes+t)*4;
@@ -156,6 +182,8 @@ __global__ void scatter(Scratch tmp,int span,int64_t* out) {
     using Scan=cub::BlockScan<Pair,lanes>;
     __shared__ typename Scan::TempStorage temp;
     int t=threadIdx.x,row=blockIdx.y,flat=row*gridDim.x+blockIdx.x;
+    int per=gridDim.x/ranks;
+    if (int(blockIdx.x%per)*tile>=width_for(tmp.map,tmp.map.rank*gridDim.y+row)) return;
     auto cursor=tmp.cursor[row];
     auto mask=tmp.mask[flat*lanes+t];
     auto offset=tmp.offsets[flat];
@@ -164,7 +192,6 @@ __global__ void scatter(Scratch tmp,int span,int64_t* out) {
     Pair pos;
     Scan(temp).ExclusiveScan(Pair{__popc(a),__popc(e)},pos,Pair{0,0},Sum{});
     int p=offset.above+pos.above,q=offset.equal+pos.equal;
-    int per=gridDim.x/ranks;
     int base=(blockIdx.x/per)*span+(blockIdx.x%per)*tile+t*4;
     auto dst=out+row*top_k;
     while (a) {
@@ -204,13 +231,32 @@ extern "C" std::size_t cloudsllm_select_workspace(int n,int span) {
 
 extern "C" cudaError_t cloudsllm_select(const float* all,int n,int span,int64_t* out,
                                         void* work,size_t bytes,cudaStream_t stream) {
+    Layout m{};
+    m.local_span=span;
+    return cloudsllm_select_rows(m,all,n,out,work,bytes,stream);
+}
+
+extern "C" cudaError_t cloudsllm_push_scores(Layout m,const float* local,
+                                             ScorePeers peers,cudaStream_t stream) {
+    int n=(m.batch*m.steps+7)/8;
+    if (!m.lengths || !local || !cloudsllm_select_workspace(n,m.local_span) ||
+        m.rank<0 || m.rank>=ranks) return cudaErrorInvalidValue;
+    push_rows<<<dim3((m.local_span+1023)/1024,n*ranks),256,0,stream>>>(m,local,peers,n);
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int64_t* out,
+                                             void* work,size_t bytes,cudaStream_t stream) {
+    int span=m.local_span;
+    if (m.lengths && (m.rank<0 || m.rank>=ranks || n!=(m.batch*m.steps+7)/8))
+        return cudaErrorInvalidValue;
     auto size=cloudsllm_select_workspace(n,span);
     if (!size || bytes<size || !work || !all || !out) return cudaErrorInvalidValue;
     int tiles=((span+tile-1)/tile)*ranks;
     auto cursor=static_cast<Cursor*>(work);
     auto hist=reinterpret_cast<int*>(cursor+n);
     auto prefix=reinterpret_cast<Pair*>(hist+bins*n);
-    Scratch tmp{cursor,hist,prefix,reinterpret_cast<unsigned*>(prefix+tiles*n)};
+    Scratch tmp{cursor,hist,prefix,reinterpret_cast<unsigned*>(prefix+tiles*n),m};
     dim3 grid(tiles,n);
     auto err=select_pass<21,11>(all,span,grid,tmp,stream);
     if (err!=cudaSuccess) return err;

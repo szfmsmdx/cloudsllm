@@ -17,6 +17,10 @@ def main():
     parser.add_argument("--draft-index", required=True)
     parser.add_argument("--socket", type=Path, required=True)
     parser.add_argument("--pages", type=int, default=159952)
+    parser.add_argument("--host-gib",type=int,default=0,
+                        help="Per-rank pinned KV tier in GiB, zero disables")
+    parser.add_argument("--host-checkpoints", type=int, default=0,
+                        help="Extra KDA and draft snapshots within the host tier")
     parser.add_argument("--states", type=int, default=240)
     parser.add_argument("--active", type=int, default=48)
     parser.add_argument("--prefill-chunk", type=int, default=2048)
@@ -39,6 +43,11 @@ def main():
         raise ValueError("Invalid scheduling parameters")
     if not 16385 <= args.pages <= 1048576:
         raise ValueError("Invalid page capacity")
+    remaining = (args.host_gib << 30) - 59120648 * args.host_checkpoints
+    if not 0 <= args.host_checkpoints <= 2048 or remaining < 0:
+        raise ValueError("Host checkpoints exceed budget")
+    if not 0 <= args.host_gib <= 230 or (args.host_gib and remaining // 159744 <= args.pages):
+        raise ValueError("The enabled host tier must exceed GPU KV capacity, at most 230 GiB/rank")
     if len(os.fsencode(args.socket)) >= 108 or not args.socket.parent.is_dir():
         raise ValueError("Expected a short socket path in an existing private directory")
     if any(k.startswith("SGLANG_SIMULATE_ACC_") for k in os.environ):
@@ -62,7 +71,8 @@ def main():
             draft = C.Draft(draft_w, net.embedding, net.head, args.states)
             del draft_w
         checkpoint(group, rank, start, "service_loaded")
-        C.serve(net, draft, group, args.pages, args.states, args.active,
+        C.serve(net, draft, group, args.pages, args.host_gib, args.host_checkpoints,
+                args.states, args.active,
                 args.prefill_chunk, args.decode_interval, args.prefill_batch,
                 args.dp_draft, args.graphs, str(args.socket))
 
