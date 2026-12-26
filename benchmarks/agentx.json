@@ -1,0 +1,139 @@
+{
+  "source": {
+    "id": 448192,
+    "commit": "91fa223c1323cd426fada8ae1981c535ffc50ab7",
+    "recipe_fingerprint": "5e83b271036667b760be23a29289660e40e2b4607e25d04e3b63f989dd802a24"
+  },
+  "image": "lmsysorg/sglang:dev-kimi-k31-pro@sha256:67fc77d1cbe67de27ca54d874c82757a4844743fea899ea7d0df547e30c2c391",
+  "harness": "1.0.14",
+  "model": {
+    "id": "moonshotai/Kimi-K3.1-Pro",
+    "revision": "80aff651e9b2d2f5b9f70f92a0a7a77054418e16",
+    "config_sha256": "d95037631e3f23bf527a9f476f25209b231b46853a84877b9c56d5672b8d1202"
+  },
+  "draft": {
+    "id": "RadixArk/Kimi-K3.1-Dflash2-Preview",
+    "revision": "ea257b38a8ee755b65287bb8ccd0938b519ce26b",
+    "config_sha256": "b59ceb231cbec61f287968de7ecdb8520c786f0a813088b7636753fd423e537a"
+  },
+  "dataset": {
+    "id": "semianalysisai/cc-traces-weka-062126",
+    "revision": "23f152f6f0f9399a85901b89a6458def0ef16729",
+    "profile": "semianalysis_cc_traces_weka_062126",
+    "traces": 393
+  },
+  "client": {
+    "concurrency": 56,
+    "benchmark_duration": 3600,
+    "warmup_grace_period": 3600,
+    "extra_inputs": {
+      "chat_template_kwargs": {
+        "thinking": true
+      },
+      "temperature": 1,
+      "top_p": 0.95
+    }
+  },
+  "client_env": {
+    "HF_HUB_OFFLINE": "1",
+    "HF_DATASETS_OFFLINE": "1",
+    "AIPERF_HTTP_TCP_USER_TIMEOUT": "900000",
+    "AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING": "0",
+    "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID": "true"
+  },
+  "frontend_env": {
+    "ETCD_ENDPOINTS": "http://127.0.0.1:2379",
+    "DYN_REQUEST_PLANE": "tcp",
+    "DYN_RESPONSE_PLANE": "tcp",
+    "DYN_EVENT_PLANE": "zmq",
+    "DYN_ROUTER_TEMPERATURE": "0",
+    "DYN_ROUTER_QUEUE_THRESHOLD": "None",
+    "DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS": "3600",
+    "DYN_TCP_CHANNEL_BUFFER": "128",
+    "DYN_TCP_REQUEST_TIMEOUT": "60",
+    "DYN_TOKENIZER_CACHE": "1",
+    "DYN_TOKENIZER_CACHE_BYTES": "8000000000",
+    "HF_HUB_OFFLINE": "1"
+  },
+  "frontend": {
+    "http-port": "8000",
+    "router-mode": "kv",
+    "router-session-affinity-ttl-secs": "14400",
+    "dyn-chat-processor": "sglang",
+    "dyn-preprocess-workers": "4",
+    "trust-remote-code": true
+  },
+  "worker_env": {
+    "DYN_EVENT_PLANE": "zmq",
+    "DYN_LIFECYCLE_TRACE_ENABLED": "1",
+    "DYN_LOG": "info,dynamo_runtime::pipeline::network::ingress::push_handler=warn",
+    "DYN_REQUEST_PLANE": "tcp",
+    "DYN_SKIP_SGLANG_LOG_FORMATTING": "1",
+    "DYN_SYSTEM_PORT": "7500",
+    "PYTHONNOUSERSITE": "1",
+    "PYTHONUNBUFFERED": "1",
+    "SGLANG_CUDA_COREDUMP_BEFORE_CRASH": "0",
+    "SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB": "32768",
+    "SGLANG_DCP_PUSH_COMBINE_MAX_ROWS": "1536",
+    "SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION": "0.1",
+    "SGLANG_PYSPY_DUMP_BEFORE_CRASH": "0",
+    "SGLANG_TIMEOUT_KEEP_ALIVE": "1800",
+    "HEAD_NODE_IP": "127.0.0.1",
+    "ETCD_ENDPOINTS": "http://127.0.0.1:2379",
+    "HF_HUB_OFFLINE": "1"
+  },
+  "worker": {
+    "model-path": "/model",
+    "served-model-name": "moonshotai/Kimi-K3.1-Pro",
+    "host": "127.0.0.1",
+    "port": "6100",
+    "nccl-port": "17500",
+    "dump-config-to": "/logs/worker_config.json",
+    "request-plane": "tcp",
+    "chunked-prefill-size": "16384",
+    "cuda-graph-max-bs-decode": "48",
+    "dcp-comm-backend": "fi_a2a",
+    "dcp-size": "8",
+    "dsa-decode-backend": "trtllm",
+    "dsa-prefill-backend": "trtllm",
+    "dyn-reasoning-parser": "kimi_k3",
+    "dyn-tool-call-parser": "kimi_k3",
+    "enable-cache-report": true,
+    "enable-hierarchical-cache": true,
+    "enable-linear-replayssm-spec": true,
+    "enable-metrics": true,
+    "expert-parallel-size": "2",
+    "gc-threshold": [
+      "700",
+      "10",
+      "100000"
+    ],
+    "hicache-io-backend": "direct",
+    "hicache-mem-layout": "page_first_direct",
+    "hicache-size": "230",
+    "kv-cache-dtype": "fp8_e4m3",
+    "mamba-full-memory-ratio": "0.66",
+    "mamba-max-states-per-path": "1",
+    "mamba-radix-cache-strategy": "extra_buffer",
+    "mamba-ssm-dtype": "float32",
+    "mamba-track-interval": "256",
+    "max-mamba-cache-size": "240",
+    "max-prefill-tokens": "16384",
+    "max-running-requests": "48",
+    "mem-fraction-static": "0.89",
+    "model-loader-extra-config": "{\"enable_multithread_load\": true}",
+    "page-size": "64",
+    "prefill-decode-interval": "16",
+    "prefill-decode-interval-min-bs": "30",
+    "speculative-algorithm": "DFLASH",
+    "speculative-draft-attention-backend": "cutedsl_mla",
+    "speculative-draft-kv-cache-dtype": "fp8_e4m3",
+    "speculative-draft-model-path": "/draft",
+    "speculative-num-draft-tokens": "5",
+    "speculative-use-block-verification": true,
+    "tensor-parallel-size": "8",
+    "trust-remote-code": true,
+    "watchdog-timeout": "3600",
+    "weight-loader-prefetch-checkpoints": true
+  }
+}
