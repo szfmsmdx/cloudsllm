@@ -58,16 +58,22 @@ PYBIND11_MODULE(_cloudsllm, m) {
         .def("clear",&Draft::clear,Unlock())
         .def("copy_state",&Draft::copy_state,Unlock())
         .def("reset",&Draft::reset,Unlock())
+        .def("same_state",&Draft::same_state,Unlock())
         .def("append",&Draft::append,Unlock())
         .def("propose",&Draft::propose,Unlock());
     py::class_<DistributedDraft>(m,"DistributedDraft")
         .def(py::init<Draft&,const Parallel&>(),py::keep_alive<1,2>(),py::keep_alive<1,3>())
+        .def(py::init<Draft&,const Parallel&,std::string>(),py::keep_alive<1,2>(),py::keep_alive<1,3>())
+        .def("graph_replays",&DistributedDraft::graph_replays,Unlock())
         .def("propose",&DistributedDraft::propose,Unlock())
         .def("verify",&DistributedDraft::verify,Unlock())
         .def("append",&DistributedDraft::append,Unlock());
     py::class_<Verify>(m,"Verify")
         .def(py::init<Network&,Draft*,Parallel&,bool,int>(),py::keep_alive<1,2>(),
              py::keep_alive<1,3>(),py::keep_alive<1,4>())
+        .def(py::init<Network&,Draft*,Parallel&,bool,int,std::string>(),py::keep_alive<1,2>(),
+             py::keep_alive<1,3>(),py::keep_alive<1,4>())
+        .def("draft_graph_replays",&Verify::draft_graph_replays,Unlock())
         .def("run",&Verify::run,Unlock());
     m.def("sample_target",&sample_target,Unlock());
     m.def("verify_block",&verify_block,Unlock());

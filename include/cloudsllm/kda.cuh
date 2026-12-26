@@ -35,4 +35,11 @@ extern "C" cudaError_t cloudsllm_kda_forward(Arguments args, cudaStream_t stream
 extern "C" cudaError_t cloudsllm_kda_commit(Arguments args, const int* keep,
                                            int* invalid, cudaStream_t stream);
 
+// Optional TP8, B=48 T=5 specializations. Same planar layout and journal,
+// so either function can be paired with the original implementation.
+// replay4 also requires 16-byte aligned state and journal.
+extern "C" cudaError_t cloudsllm_kda_verify5(Arguments args, cudaStream_t stream);
+extern "C" cudaError_t cloudsllm_kda_replay4(Arguments args, const int* keep,
+                                             int* invalid, cudaStream_t stream);
+
 }  // namespace cloudsllm::kda

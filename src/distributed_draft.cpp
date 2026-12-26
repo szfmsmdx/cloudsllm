@@ -1,5 +1,13 @@
 #include "cloudsllm/distributed_draft.hpp"
 #include "cloudsllm/network.hpp"
+#include "cloudsllm/draft_graph.hpp"
+
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
+#include <array>
+#include <chrono>
+#include <iostream>
 
 #include <ATen/ATen.h>
 #include <cstdint>
@@ -38,11 +46,112 @@ private:
 };
 }  // namespace
 
+// Each supported local shape owns an independent graph pool. B can change
+// between calls, so row partitioning, wraparound and NCCL stay outside the
+// graph. Only the read-only draft computation is replayed.
+struct DistributedDraft::Graphs {
+    struct Entry {
+        int visits = 0;
+        int64_t replays = 0;
+        cudaStream_t stream = nullptr;
+        Tensor slots, anchor, uniforms;
+        DraftProposal result;
+        std::unique_ptr<at::cuda::CUDAGraph> graph;
+    };
+    DraftGraphRows plan;
+    std::array<Entry, 2> entries;
+
+    explicit Graphs(DraftGraphRows rows) : plan(rows) {}
+
+    DraftProposal run(Draft& draft, const Tensor& slots, const Tensor& anchor,
+                      const Tensor& uniforms, int rank) {
+        const int n = anchor.size(0);
+        auto eager = [&] {
+            draft.select(slots);
+            return draft.propose(anchor, uniforms);
+        };
+        if (!plan.accepts(n) || !slots.is_cuda() || slots.dim() != 1 || slots.numel() != n ||
+            slots.scalar_type() != at::kInt || anchor.device() != slots.device() ||
+            anchor.scalar_type() != at::kLong || anchor.dim() != 1 ||
+            uniforms.device() != slots.device() || uniforms.scalar_type() != at::kFloat ||
+            uniforms.sizes() != at::IntArrayRef({n, 4})) return eager();
+
+        auto& entry = entries[n - 5];
+        auto current = c10::cuda::getCurrentCUDAStream();
+        auto stream = current.stream();
+        if (!stream || current.device_index() != slots.get_device() ||
+            (entry.graph && entry.stream != stream)) return eager();
+        cudaStreamCaptureStatus status;
+        C10_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+        TORCH_CHECK(status == cudaStreamCaptureStatusNone, "Nested draft capture is unsupported");
+        if (entry.visits < DraftGraphRows::warmups) {
+            ++entry.visits;
+            return eager();
+        }
+        if (!entry.graph) {
+            entry.stream = stream;
+            entry.slots = at::empty({n}, slots.options().dtype(at::kLong));
+            entry.anchor = at::empty({n}, anchor.options());
+            entry.uniforms = at::empty({n, 4}, uniforms.options());
+        }
+        entry.slots.copy_(slots);
+        entry.anchor.copy_(anchor);
+        entry.uniforms.copy_(uniforms);
+        // Rebind the host-side batch and slots even after another shape or an
+        // append. select aliases the int64 input. Only the device indices,
+        // lengths and live ring contents are looked up inside the graph.
+        draft.select(entry.slots);
+        if (!entry.graph) {
+            auto begin = std::chrono::steady_clock::now();
+            current.synchronize();
+            auto graph = std::make_unique<at::cuda::CUDAGraph>();
+            graph->capture_begin();
+            try {
+                entry.result = draft.propose(entry.anchor, entry.uniforms);
+            } catch (...) {
+                try { graph->capture_end(); } catch (...) {}
+                throw;
+            }
+            graph->capture_end();
+            entry.graph = std::move(graph);
+            if (!rank) {
+                auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-begin);
+                std::cerr << "Captured local draft proposal rows=" << n
+                          << " seconds=" << elapsed.count() << "\n";
+            }
+        }
+        entry.graph->replay();
+        ++entry.replays;
+        // Never expose the persistent graph outputs. The previous path must
+        // remain usable after another proposal call.
+        const auto& [tokens, ids, q] = entry.result;
+        return {tokens.clone(), ids.clone(), q.clone()};
+    }
+};
+
+DistributedDraft::DistributedDraft(Draft& draft, const Parallel& group, std::string graph_rows)
+    : draft_(draft), group_(group) {
+    auto plan = DraftGraphRows::parse(graph_rows);
+    TORCH_CHECK(plan.mask >= 0, "Draft graph rows must be 0, 5, 6 or 5,6");
+    if (plan.mask) graphs_ = std::make_unique<Graphs>(plan);
+}
+DistributedDraft::~DistributedDraft() = default;
+
+int64_t DistributedDraft::graph_replays(int rows) const {
+    return graphs_ && graphs_->plan.accepts(rows) ? graphs_->entries[rows - 5].replays : 0;
+}
+
 std::pair<at::Tensor, DraftProposal> DistributedDraft::propose(
     const Tensor& slots, const Tensor& anchor, const Tensor& uniforms) const {
     Rows rows(group_, anchor.size(0));
-    draft_.select(rows.local(slots));
-    auto path = draft_.propose(rows.local(anchor), rows.local(uniforms));
+    DraftProposal path;
+    if (graphs_) {
+        path = graphs_->run(draft_, rows.local(slots), rows.local(anchor), rows.local(uniforms),
+                            group_.rank());
+    } else {
+        draft_.select(rows.local(slots));
+        path = draft_.propose(rows.local(anchor), rows.local(uniforms));
+    }
     auto tokens = rows.collect(std::get<0>(path));
     return {std::move(tokens), std::move(path)};
 }

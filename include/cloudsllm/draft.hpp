@@ -27,6 +27,9 @@ public:
     void clear(int slot);
     void copy_state(int source, int target);
     void reset();  // Invalidate all sequences.
+    // Synchronous diagnostic only. Compare all FP8 ring bytes and lengths,
+    // including unused positions, in two ranges of physical slots.
+    bool same_state(int left, int right, int count) const;
 private:
     friend class Checkpoints;
     void checkpoint(int slot,unsigned char* host,bool load);

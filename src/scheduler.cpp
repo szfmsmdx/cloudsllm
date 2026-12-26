@@ -55,6 +55,8 @@ struct Result {
     std::array<int,block> output; // accepted candidates followed by corrected token
 };
 
+std::string_view option(const char* name);
+
 // Rank zero owns scheduling and random draws. The draft runs on rank zero
 // or follows the DP8 split. Every rank commits identical target lengths.
 class Team {
@@ -72,7 +74,8 @@ public:
     Team(Network& net,Draft* draft,Parallel& group,const Settings& cfg)
         : net_(net),draft_(draft),group_(group),lead_(group.rank()==0),
           opts_(at::TensorOptions().device(at::kCUDA,group.rank()).dtype(at::kInt)),
-          verifier_(net,draft,group,cfg.distributed,cfg.graphs),
+          verifier_(net,draft,group,cfg.distributed,cfg.graphs,
+                    std::string(option("CLOUDSLLM_DRAFT_GRAPH_ROWS"))),
           checkpoints_(net,draft,cfg.host_checkpoints),states_(cfg.states),
           timer_(lead_ && !cfg.graphs && std::getenv("CLOUDSLLM_TIMELINE") &&
                  std::string_view(std::getenv("CLOUDSLLM_TIMELINE"))=="1") {}

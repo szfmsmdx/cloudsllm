@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -16,6 +17,11 @@ public:
     ~Parallel();
     int rank() const;
     void reduce(at::Tensor& x) const;
+    bool shard_ffn(std::int64_t rows) const;
+    // In-place on contiguous [8,...] buffers. Only the rank's slice is
+    // valid after reduce_scatter. That slice is the input to gather_into.
+    at::Tensor reduce_scatter(at::Tensor& x) const;
+    void gather_into(at::Tensor& x) const;
     void broadcast(at::Tensor x) const;
     at::Tensor exchange(const at::Tensor& x) const;
     at::Tensor gather(const at::Tensor& x) const;

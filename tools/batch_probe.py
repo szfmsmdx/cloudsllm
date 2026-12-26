@@ -45,7 +45,9 @@ class Probe:
         self.meter = C.Profile()
         self.checkpoints = C.Checkpoints(self.net, self.draft, 9)
         self.eager = C.Verify(self.net, self.draft, group, True, 0)
-        self.graph = C.Verify(self.net, self.draft, group, True, len(args.prefix))
+        self.graph = (C.Verify(self.net, self.draft, group, True, 0, args.draft_graph_rows)
+                      if args.draft_graph_rows else
+                      C.Verify(self.net, self.draft, group, True, len(args.prefix)))
         checkpoint(group, rank, start, "probe_loaded")
         self.memory()
 
@@ -195,7 +197,7 @@ class Probe:
     def verify(self, anchors):
         b, span = self.b, self.prefix+67
         pages = self.pages(b, 2)
-        def once(executor, coins, profile=False, next_check=False):
+        def once(executor, coins, profile=False, next_check=False, paired=False):
             self.restore()
             lengths = ints([span-5]*b)
             torch.cuda.synchronize()
@@ -218,7 +220,7 @@ class Probe:
                 after = self.net.forward(result[:, 5:].long().contiguous(), span+1)[0]
                 assert torch.isfinite(after).all()
                 return result.clone(), after
-            return elapsed
+            return (elapsed, result.clone()) if paired else elapsed
 
         def measure(executor, n):
             return [once(executor, self.random((b, 9))) for _ in range(n)]
@@ -245,6 +247,9 @@ class Probe:
         latency = measure(self.eager, self.a.samples)
         report(self.rank, "eager", batch=b, span=span, median_ms=statistics.median(latency),
                min_ms=min(latency), n=len(latency))
+        if self.a.draft_graph_rows:
+            from draft_graph_probe import run
+            return run(self, anchors, coins, gold, scores, once)
         if not self.a.graph:
             return
         startup = measure(self.graph, 8)
@@ -342,6 +347,7 @@ def main():
     p.add_argument("--prefix", type=int, nargs="+", default=[4096, 32768])
     p.add_argument("--samples", type=int, default=5)
     p.add_argument("--graph", action="store_true")
+    p.add_argument("--draft-graph-rows", choices=("5", "6", "5,6"))
     p.add_argument("--host-check", action="store_true")
     p.add_argument("--compare-chunks", action="store_true")
     args = p.parse_args()
@@ -353,6 +359,9 @@ def main():
         p.error("Invalid shape, page count or prefix lengths")
     if args.compare_chunks and (args.batch < 32 or max(args.prefix)+4096 > 1<<20):
         p.error("Chunk comparison needs 64 suffix pages and room for 4096 more tokens")
+    if args.draft_graph_rows and (args.graph or args.states < 3 * args.batch + 1 or
+                                  str((args.batch + 7) // 8) not in args.draft_graph_rows.split(",")):
+        p.error("Select the local DP width, disable --graph and provide at least 3*batch+1 states")
     if args.graph and os.environ.get("CLOUDSLLM_MOE_PROFILE") == "1":
         p.error("Graph capture cannot include synchronous route tracing")
     if any(k.startswith("SGLANG_SIMULATE_ACC_") for k in os.environ):

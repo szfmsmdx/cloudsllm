@@ -1,4 +1,6 @@
 #include "cloudsllm/ops.cuh"
+#include <cstdlib>
+#include <cstring>
 
 namespace cloudsllm::ops {
 namespace {
@@ -96,6 +98,85 @@ __global__ void mix_rows(Mix a) {
     }
 }
 
+// Each thread owns exactly fourteen columns. Hold its BF16 residuals in
+// pairs across the softmax, avoiding the second read of all K input rows.
+// One warp per residual reduces all the partials after a single barrier.
+// The column and warp reduction order is identical to mix_rows.
+template<int K>
+__global__ __launch_bounds__(threads,1) void cached_rows(Mix a) {
+    constexpr int elements=hidden/threads, pairs=elements/2;
+    static_assert(threads==512 && elements==14 && K<=9);
+    __shared__ float partial[K][32], logits[K], tmp[32];
+    int tid=threadIdx.x, warp=tid/32, lane=tid%32;
+    auto base=size_t(blockIdx.x)*hidden+tid;
+    __nv_bfloat162 values[K][pairs];
+    float query[elements];
+    #pragma unroll
+    for (int i=0;i<elements;++i) query[i]=a.query[tid+i*threads];
+    #pragma unroll
+    for (int r=0;r<K;++r) {
+        auto x=a.residual[r]+base;
+        float dot=0, ss=0;
+        #pragma unroll
+        for (int i=0;i<pairs;++i) {
+            bf lo=x[(2*i)*threads], hi=x[(2*i+1)*threads];
+            values[r][i]=__halves2bfloat162(lo,hi);
+            dot=fmaf(float(lo),query[2*i],dot);
+            dot=fmaf(float(hi),query[2*i+1],dot);
+            ss=fmaf(float(lo),float(lo),ss);
+            ss=fmaf(float(hi),float(hi),ss);
+        }
+        dot=warp_sum(dot);
+        ss=warp_sum(ss);
+        if (!lane) {
+            partial[r][warp]=dot;
+            partial[r][16+warp]=ss;
+        }
+    }
+    __syncthreads();
+    if (warp<K) {
+        float d=partial[warp][lane];
+        float total=warp_sum(lane<16?d:0.f);
+        float sq=warp_sum(lane>=16?d:0.f);
+        if (!lane) logits[warp]=total*rsqrtf(sq/hidden+eps);
+    }
+    __syncthreads();
+    if (!tid) {
+        float maximum=logits[0], denom=0;
+        #pragma unroll
+        for (int i=1;i<K;++i) maximum=fmaxf(maximum,logits[i]);
+        #pragma unroll
+        for (int i=0;i<K;++i) denom+=(logits[i]=expf(logits[i]-maximum));
+        #pragma unroll
+        for (int i=0;i<K;++i) logits[i]/=denom;
+    }
+    __syncthreads();
+    float v[elements]={};
+    #pragma unroll
+    for (int r=0;r<K;++r) {
+        #pragma unroll
+        for (int i=0;i<pairs;++i) {
+            float2 x=__bfloat1622float2(values[r][i]);
+            v[2*i]=fmaf(logits[r],x.x,v[2*i]);
+            v[2*i+1]=fmaf(logits[r],x.y,v[2*i+1]);
+        }
+    }
+    float ss=0;
+    #pragma unroll
+    for (int i=0;i<elements;++i) {
+        bf m=__float2bfloat16_rn(v[i]);
+        if (a.mixed) a.mixed[base+i*threads]=m;
+        v[i]=float(m);
+        ss=fmaf(v[i],v[i],ss);
+    }
+    float scale=rsqrtf(sum<threads>(ss,tmp)/hidden+eps);
+    #pragma unroll
+    for (int i=0;i<elements;++i) {
+        float gamma=float(a.gamma[tid+i*threads]);
+        a.normalized[base+i*threads]=__float2bfloat16_rn(v[i]*scale*gamma);
+    }
+}
+
 __global__ void activate(const bf* z, bf* y, int width, int total) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
@@ -108,7 +189,29 @@ __global__ void activate(const bf* z, bf* y, int width, int total) {
 
 cudaError_t mix_norm(Mix inputs, int rows, cudaStream_t stream) {
     if (rows <= 0 || inputs.count < 1 || inputs.count > 9) return cudaErrorInvalidValue;
+    static const bool cached=[]{
+        auto value=std::getenv("CLOUDSLLM_CACHE_RESIDUAL");
+        return value && std::strcmp(value,"1")==0;
+    }();
+    if (cached) return mix_norm_cached(inputs,rows,stream);
     mix_rows<<<rows,threads,0,stream>>>(inputs);
+    return cudaGetLastError();
+}
+
+cudaError_t mix_norm_cached(Mix inputs, int rows, cudaStream_t stream) {
+    if (rows<=0) return cudaErrorInvalidValue;
+    switch(inputs.count) {
+        case 1: mix_rows<<<rows,threads,0,stream>>>(inputs); break;
+        case 2: cached_rows<2><<<rows,threads,0,stream>>>(inputs); break;
+        case 3: cached_rows<3><<<rows,threads,0,stream>>>(inputs); break;
+        case 4: cached_rows<4><<<rows,threads,0,stream>>>(inputs); break;
+        case 5: cached_rows<5><<<rows,threads,0,stream>>>(inputs); break;
+        case 6: cached_rows<6><<<rows,threads,0,stream>>>(inputs); break;
+        case 7: cached_rows<7><<<rows,threads,0,stream>>>(inputs); break;
+        case 8: cached_rows<8><<<rows,threads,0,stream>>>(inputs); break;
+        case 9: cached_rows<9><<<rows,threads,0,stream>>>(inputs); break;
+        default: return cudaErrorInvalidValue;
+    }
     return cudaGetLastError();
 }
 

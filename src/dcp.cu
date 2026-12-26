@@ -171,6 +171,119 @@ __global__ void tiled_scores(Layout m,const bf* q,const bf* weights,const bf* in
         }
     }
 }
+// A warp covers one or two adjacent 16-key fragments. Hold BF16 keys in
+// registers for the entire query group. Only one query's FP32 accumulators
+// are live at a time, and every Q fragment feeds both sets of MMAs.
+template<int Q>
+__device__ __forceinline__ void stage_queries(const bf* q, uint4* smem, int tid) {
+    constexpr int vectors = Q*num_heads*index_dim/8;
+    auto* src = reinterpret_cast<const uint4*>(q);
+    static_assert(vectors%256==0);
+    #pragma unroll
+    for (int j=0; j<vectors/256; ++j) {
+        int i=tid+256*j;
+        int swizzle = i ^ (((i/16)&1)*4);
+        auto dst = static_cast<unsigned>(__cvta_generic_to_shared(smem+swizzle));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"::"r"(dst),"l"(src+i):"memory");
+    }
+    asm volatile("cp.async.commit_group;":::"memory");
+}
+
+template<int Q,int Groups,int Parts=2>
+__global__ void reuse_scores(Layout m, const bf* q, const bf* weights, const bf* index,
+                             float* out) {
+    constexpr int warps=8, columns=warps*16*Parts, tokens=Q*Groups;
+    static_assert((Q==4 && (Groups==1 || Groups==2)) || (Q==5 && Groups==1));
+    static_assert(Parts==1 || Parts==2);
+    static_assert(num_heads==32 && index_dim==128);
+    __shared__ uint4 shared_q[Q*num_heads*index_dim/8];
+    int row=blockIdx.y*tokens, b=row/m.steps;
+    int lane=threadIdx.x, tid=threadIdx.y*32+lane, pair=lane&3, r=lane>>2;
+    int tile=blockIdx.x*columns;
+    int first=tile+threadIdx.y*16*Parts;
+    int end0=m.lengths[b]+row%m.steps, last=end0+tokens-1;
+    out += size_t(row)*m.local_span;
+    // Block-uniform exit. Fill the dense tail for both IPC and AllToAll.
+    if (tile*ranks+m.rank>last) {
+        if (tid<columns && tile+tid<m.local_span) {
+            #pragma unroll
+            for (int t=0;t<tokens;++t) out[t*m.local_span+tile+tid]=-CUDART_INF_F;
+        }
+        return;
+    }
+    q += row*num_heads*index_dim;
+    weights += row*num_heads+pair*2;
+    stage_queries<Q>(q,shared_q,tid);
+    // All lanes, even in a partial tile, participate in the warp MMA and
+    // the CTA barrier. Redirect unused key loads to the tile's first live key.
+    auto address=[&](int local) {
+        if (local*ranks+m.rank>last) local=tile;
+        return reinterpret_cast<const uint4*>(index+size_t(slot(m,b,local))*index_dim);
+    };
+    uint4 lo[Parts][4],hi[Parts][4];
+    #pragma unroll
+    for (int part=0;part<Parts;++part) {
+        auto* a=address(first+part*16+r);
+        auto* c=address(first+part*16+r+8);
+        #pragma unroll
+        for (int j=0;j<4;++j) {
+            lo[part][j]=a[4*j+pair];
+            hi[part][j]=c[4*j+pair];
+        }
+    }
+    #pragma unroll
+    for (int group=0;group<Groups;++group) {
+        if (group) {
+            __syncthreads();
+            stage_queries<Q>(q+group*Q*num_heads*index_dim,shared_q,tid);
+        }
+        asm volatile("cp.async.wait_group 0;":::"memory");
+        __syncthreads();
+        #pragma unroll 1
+        for (int t=0;t<Q;++t) {
+            float4 acc[Parts][4]={};
+            #pragma unroll
+            for (int j=0;j<4;++j) {
+                int col=4*j+pair;
+                #pragma unroll
+                for (int h=0;h<4;++h) {
+                    auto v=shared_q[((t*4+h)*8+r)*16+(col^((r&1)*4))];
+                    #pragma unroll
+                    for (int part=0;part<Parts;++part) {
+                        auto a=lo[part][j], c=hi[part][j];
+                        accumulate(acc[part][h],a.x,c.x,a.y,c.y,v.x,v.y);
+                        accumulate(acc[part][h],a.z,c.z,a.w,c.w,v.z,v.w);
+                    }
+                }
+            }
+            int step=group*Q+t;
+            #pragma unroll
+            for (int part=0;part<Parts;++part) {
+                float x=0, y=0;
+                #pragma unroll
+                for (int h=0;h<4;++h) {
+                    int k=step*num_heads+h*8;
+                    float a=float(weights[k]), d=float(weights[k+1]);
+                    x+=a*fmaxf(acc[part][h].x,0)+d*fmaxf(acc[part][h].y,0);
+                    y+=a*fmaxf(acc[part][h].z,0)+d*fmaxf(acc[part][h].w,0);
+                }
+                #pragma unroll
+                for (int d=2;d;d>>=1) {
+                    x+=__shfl_xor_sync(0xffffffff,x,d);
+                    y+=__shfl_xor_sync(0xffffffff,y,d);
+                }
+                if (!pair) {
+                    int i=first+16*part+r, end=end0+step;
+                    if (i<m.local_span)
+                        out[step*m.local_span+i]=i*ranks+m.rank<=end?x/64.f:-CUDART_INF_F;
+                    if (i+8<m.local_span)
+                        out[step*m.local_span+i+8]=(i+8)*ranks+m.rank<=end?y/64.f:-CUDART_INF_F;
+                }
+            }
+        }
+    }
+}
+
 __global__ void mask_padding(float* p,int count) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i<count) p[i]=-CUDART_INF_F;
@@ -221,6 +334,26 @@ cudaError_t score_tiled(Layout m,const bf* q,const bf* weights,const bf* index,
         tiled_scores<5><<<grid,dim3(32,8),0,stream>>>(m,q,weights,index,out);
     else
         tiled_scores<4><<<grid,dim3(32,8),0,stream>>>(m,q,weights,index,out);
+    auto err=cudaGetLastError();
+    if (err!=cudaSuccess) return err;
+    int padding=((8-rows%8)%8)*m.local_span;
+    if (padding) mask_padding<<<(padding+255)/256,256,0,stream>>>(out+size_t(rows)*m.local_span,padding);
+    return cudaGetLastError();
+}
+cudaError_t score_reuse(Layout m,const bf* q,const bf* weights,const bf* index,
+                        float* out,cudaStream_t stream,int group) {
+    int rows=m.batch*m.steps;
+    dim3 block(32,8);
+    int tiles=(m.local_span+255)/256;
+    if (group==16 && m.steps%8==0)
+        reuse_scores<4,2,1><<<dim3((m.local_span+127)/128,rows/8),block,0,stream>>>(m,q,weights,index,out);
+    else if (group==8 && m.steps%8==0)
+        reuse_scores<4,2><<<dim3(tiles,rows/8),block,0,stream>>>(m,q,weights,index,out);
+    else if ((group==4 || group==8) && m.steps%4==0)
+        reuse_scores<4,1><<<dim3(tiles,rows/4),block,0,stream>>>(m,q,weights,index,out);
+    else if (group==5 && m.steps==5)
+        reuse_scores<5,1><<<dim3(tiles,rows/5),block,0,stream>>>(m,q,weights,index,out);
+    else return score_tiled(m,q,weights,index,out,stream);
     auto err=cudaGetLastError();
     if (err!=cudaSuccess) return err;
     int padding=((8-rows%8)%8)*m.local_span;

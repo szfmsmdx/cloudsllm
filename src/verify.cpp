@@ -1,6 +1,7 @@
 #include "cloudsllm/verify.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/distributed_draft.hpp"
+#include "cloudsllm/draft_graph.hpp"
 #include <ATen/ATen.h>
 #include "cloudsllm/timing.hpp"
 #include <ATen/cuda/CUDAGraph.h>
@@ -50,11 +51,13 @@ struct Verify::Impl {
     // output frame is consumed before any subsequent graph is launched.
     at::cuda::MempoolId_t pool = at::cuda::graph_pool_handle();
 
-    Impl(Network& n,Draft* d,Parallel& g,bool distributed,int graphs)
+    Impl(Network& n,Draft* d,Parallel& g,bool distributed,int graphs,std::string rows)
         :net(n),draft(d),group(g),limit(graphs) {
         TORCH_CHECK(graphs>=0 && graphs<=32);
         TORCH_CHECK((group.rank()==0 || distributed) == bool(draft));
-        if (distributed) dp.emplace(*draft,group);
+        TORCH_CHECK(DraftGraphRows::parse(rows).valid(distributed,graphs),
+                    "Draft graph rows require DP8 and disabled full verification graphs");
+        if (distributed) dp.emplace(*draft,group,std::move(rows));
     }
     Tensor step(const Tensor& slots,const Tensor& lengths,const Tensor& pages,
                 const Tensor& anchors,int span,const Tensor& coins) {
@@ -95,9 +98,12 @@ struct Verify::Impl {
     }
 };
 
-Verify::Verify(Network& net,Draft* draft,Parallel& group,bool dp,int graphs)
-    : impl_(std::make_unique<Impl>(net,draft,group,dp,graphs)) {}
+Verify::Verify(Network& net,Draft* draft,Parallel& group,bool dp,int graphs,std::string rows)
+    : impl_(std::make_unique<Impl>(net,draft,group,dp,graphs,std::move(rows))) {}
 Verify::~Verify() = default;
+int64_t Verify::draft_graph_replays(int rows) const {
+    return impl_->dp ? impl_->dp->graph_replays(rows) : 0;
+}
 
 Tensor Verify::run(const Tensor& slots,const Tensor& lengths,const Tensor& pages,
                    const Tensor& anchor,int span,const Tensor& uniforms) {

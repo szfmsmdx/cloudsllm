@@ -38,6 +38,16 @@ struct PagedPool::Impl {
                    std::strcmp(std::getenv("CLOUDSLLM_DSA"),"softmax")==0;
     bool tiled = std::getenv("CLOUDSLLM_TILED_INDEX") &&
                  std::strcmp(std::getenv("CLOUDSLLM_TILED_INDEX"),"1")==0;
+    int reuse = [] {
+        const char* v=std::getenv("CLOUDSLLM_INDEX_REUSE");
+        if (!v) return 0;
+        if (std::strcmp(v,"8x16")==0) return 16;
+        if (std::strcmp(v,"8")==0) return 8;
+        if (std::strcmp(v,"4")==0) return 4;
+        return 0;
+    }();
+    bool reuse_verify = std::getenv("CLOUDSLLM_INDEX_REUSE_VERIFY") &&
+                        std::strcmp(std::getenv("CLOUDSLLM_INDEX_REUSE_VERIFY"),"1")==0;
     bool radix = std::getenv("CLOUDSLLM_RADIX_TOPK") &&
                  std::strcmp(std::getenv("CLOUDSLLM_RADIX_TOPK"),"1")==0;
     static constexpr size_t inbox_bytes=size_t(512)<<20;
@@ -169,8 +179,14 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
         auto scores=at::empty({ranks,n,m.local_span},x.options().dtype(at::kFloat));
         auto q=at::mm(qa,wq_.t());
         auto weights=at::mm(x,mix_.t());
-        auto scorer=p.tiled?dcp::score_tiled:dcp::score;
-        C10_CUDA_CHECK(scorer(m,raw(q),raw(weights),index,scores.data_ptr<float>(),current()));
+        const int reuse=m.steps==5 && p.reuse_verify ? 5 : m.steps>=128 ? p.reuse : 0;
+        if (p.tiled && reuse && span>=32768) {
+            C10_CUDA_CHECK(dcp::score_reuse(m,raw(q),raw(weights),index,
+                                            scores.data_ptr<float>(),current(),reuse));
+        } else {
+            auto scorer=p.tiled?dcp::score_tiled:dcp::score;
+            C10_CUDA_CHECK(scorer(m,raw(q),raw(weights),index,scores.data_ptr<float>(),current()));
+        }
         timing::mark(timing::Stage::index);
         Tensor global;
         const float* candidates=nullptr;

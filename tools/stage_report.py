@@ -98,7 +98,12 @@ def estimate(row, r):
     gate_rows = row.get("gate_gather_rows", 0)
     if type(gate_rows) is not int or not 0 <= gate_rows < rows or (gate_rows and 8*gate_rows < rows):
         raise ValueError("Invalid row-sharded gate count")
-    gate_bus = 92*gate_rows*32*4*7
+    # Column sharding gathers FP32 expert probabilities before global top-k.
+    gate_cols = row.get("gate_gather_cols", 0)
+    if (type(gate_cols) is not int or gate_cols not in (0,112,224,448)
+            or (gate_cols and gate_rows)):
+        raise ValueError("Invalid column-sharded gate count")
+    gate_bus = 92*(gate_rows*32 + gate_cols*rows)*4*7
     reduce_bus += gate_bus
     # The optional FFN path scatters the FP32 sum and gathers BF16 outputs.
     # Weights stay resident in full. Only local rows need the expansion GEMM.

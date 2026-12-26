@@ -31,6 +31,11 @@ def main():
     parser.add_argument("--dp-draft", action="store_true", help="Distribute draft rows across eight ranks")
     parser.add_argument("--graphs", type=int, default=0, help="Maximum capture shapes, zero disables")
     args = parser.parse_args()
+    rows = os.environ.get("CLOUDSLLM_DRAFT_GRAPH_ROWS", "0")
+    if rows not in ("", "0", "5", "6", "5,6"):
+        parser.error("CLOUDSLLM_DRAFT_GRAPH_ROWS must be 0, 5, 6 or 5,6")
+    if rows not in ("", "0") and (args.graphs or not args.dp_draft):
+        parser.error("Local proposal graphs require --dp-draft and --graphs 0")
     if args.graphs and os.environ.get("CLOUDSLLM_TIMELINE") == "1":
         parser.error("Per-layer events require eager execution")
     if args.graphs and os.environ.get("CLOUDSLLM_MOE_PROFILE") == "1":

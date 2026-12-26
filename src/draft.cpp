@@ -202,8 +202,17 @@ void Draft::select(Tensor slots) {
     if (slots.numel() > 1)
         legal = legal & (sorted.slice(0,1) > sorted.narrow(0,0,slots.numel()-1)).all();
     at::_assert_async(legal, "Invalid draft slots");
-    m.slots = slots.to(at::kLong);
+    // Graph replay requires a stable address for preallocated int64 slots.
+    m.slots = slots.scalar_type() == at::kLong ? slots : slots.to(at::kLong);
     m.batch = slots.numel();
+}
+
+bool Draft::same_state(int left, int right, int count) const {
+    const auto& m = *impl_;
+    TORCH_CHECK(left >= 0 && right >= 0 && count > 0 &&
+                std::max(left, right) <= m.lengths.numel() - count, "Invalid draft slot ranges");
+    return at::equal(m.lengths.narrow(0,left,count), m.lengths.narrow(0,right,count)) &&
+           at::equal(m.storage.narrow(1,left,count), m.storage.narrow(1,right,count));
 }
 
 void Draft::clear(int slot) {

@@ -1,5 +1,5 @@
 #include "cloudsllm/kda_prefill.cuh"
-#include "cloudsllm/kda.hpp"
+#include "cloudsllm/kda_opt.hpp"
 
 #include <cstdint>
 
@@ -76,10 +76,11 @@ __device__ float4 load4(const bf* ptr) {
             __bfloat162float(__ushort_as_bfloat16(p.y >> 16))};
 }
 
+template<bool Packed>
 __device__ bf raw(const Arguments& a, int b, int slot, int p, int t, int channel) {
     const int size = a.heads * dim;
     if (t < 0) return a.history[((idx(slot) * 3 + p) * 3 + t + 3) * size + channel];
-    return (p == 0 ? a.q : p == 1 ? a.k : a.v)[(idx(b) * a.steps + t) * size + channel];
+    return (p == 0 ? a.q : p == 1 ? a.k : a.v)[(idx(b) * a.steps + t) * (Packed ? 4 : 1) * size + channel];
 }
 
 template<int Stride>
@@ -89,16 +90,56 @@ __device__ uint4 fragment(const float (&x)[chunk][Stride], int col, int lane) {
             pack(x[row][j + 8], x[row][j + 9]), pack(x[row + 8][j + 8], x[row + 8][j + 9])};
 }
 
+template<int Stride>
 struct Scratch {
-    union { float q[chunk][dim]; float4 qk[8][2][32]; };
-    union { float v[chunk][dim]; float4 kk[8][2][32]; };
-    float k[chunk][dim], g[chunk][dim];
+    union { float q[chunk][Stride]; float4 qk[8][2][32]; };
+    union { float v[chunk][Stride]; float4 kk[8][2][32]; };
+    float k[chunk][Stride], g[chunk][Stride];
     float beta[chunk];
     float a[chunk][chunk], c[chunk][chunk];
 };
 
+// Read adjacent pairs in MMA lane order. Eight padding floats per row
+// place the four rows of each half-warp on distinct shared-memory banks.
+// Form the Q, K, W and inverse-K fragments from the same loads instead of
+// writing scaled Q, K, W back to scratch and reading the fragments again.
+template<int Stride>
+__device__ void scaled_fragments(const Scratch<Stride>& s, Tile& tile,
+                                 uint4& q, uint4& k, uint2 (&keys)[2],
+                                 int warp, int lane) {
+    unsigned fq[4], fk[4], fw[4], fr[4];
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int col = warp * chunk + (lane % 4) * 2 + half * 8;
+        const auto last = *reinterpret_cast<const float2*>(&s.g[chunk - 1][col]);
+        #pragma unroll
+        for (int side = 0; side < 2; ++side) {
+            const int row = lane / 4 + 8 * side, j = half * 2 + side;
+            const auto a = *reinterpret_cast<const float2*>(&s.q[row][col]);
+            const auto b = *reinterpret_cast<const float2*>(&s.k[row][col]);
+            const auto g = *reinterpret_cast<const float2*>(&s.g[row][col]);
+            const float dx = __expf(g.x), dy = __expf(g.y);
+            const float ix = __expf(-g.x), iy = __expf(-g.y);
+            const float kx = b.x * dx, ky = b.y * dy;
+            fq[j] = pack(a.x * dx, a.y * dy);
+            fk[j] = pack(kx, ky);
+            fw[j] = pack(b.x * __expf(last.x - g.x), b.y * __expf(last.y - g.y));
+            // Retain both multiplications and their order from the original path.
+            fr[j] = pack((kx * ix) * ix, (ky * iy) * iy);
+        }
+    }
+    q = {fq[0], fq[1], fq[2], fq[3]};
+    k = {fk[0], fk[1], fk[2], fk[3]};
+    keys[0] = {fr[0], fr[2]};
+    keys[1] = {fr[1], fr[3]};
+    tile.q[warp][lane] = q;
+    tile.k[warp][lane] = k;
+    tile.w[warp][lane] = {transpose(fw[0]), transpose(fw[2]), transpose(fw[1]), transpose(fw[3])};
+}
+
+template<bool Packed>
 __global__ void prepare(Arguments a, Tile* tiles, int nchunks) {
-    __shared__ Scratch s;
+    __shared__ Scratch<Packed ? dim + 8 : dim> s;
     const int id = blockIdx.x / nchunks, start = blockIdx.x % nchunks * chunk;
     const int b = id / a.heads, h = id % a.heads;
     const int slot = a.slots ? a.slots[b] : b;
@@ -123,7 +164,7 @@ __global__ void prepare(Arguments a, Tile* tiles, int nchunks) {
             if (t < 0)
                 value = load4(a.history + ((idx(slot) * 3 + p) * 3 + t + 3) * size + channel);
             else if (t < a.steps)
-                value = load4(src + (idx(b) * a.steps + t) * size + channel);
+                value = load4(src + (idx(b) * a.steps + t) * (Packed ? 4 : 1) * size + channel);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 float z = reinterpret_cast<float*>(&value)[j];
@@ -186,36 +227,48 @@ __global__ void prepare(Arguments a, Tile* tiles, int nchunks) {
         tile.decay[tid] = __expf(sum);
     }
     __syncthreads();
-    // Reuse the V array for W now that every V fragment is stored.
-    #pragma unroll
-    for (int t = tid / dim; t < chunk; t += 2) {
-        const int i = tid % dim;
-        const float g = s.g[t][i], k = s.k[t][i];
-        s.q[t][i] *= __expf(g);
-        s.k[t][i] = k * __expf(g);
-        s.v[t][i] = k * __expf(s.g[chunk - 1][i] - g);
-    }
-    __syncthreads();
     const int col = warp * chunk;
-    auto q = fragment(s.q, col, lane), k = fragment(s.k, col, lane);
-    tile.q[warp][lane] = q;
-    tile.k[warp][lane] = k;
-    auto wt = fragment(s.v, col, lane);
-    tile.w[warp][lane] = {transpose(wt.x), transpose(wt.z), transpose(wt.y), transpose(wt.w)};
+    uint4 q, k;
+    uint2 keys[2];
+    if constexpr (Packed) {
+        scaled_fragments(s, tile, q, k, keys, warp, lane);
+    } else {
+        // Reuse the V array for W now that every V fragment is stored.
+        #pragma unroll
+        for (int t = tid / dim; t < chunk; t += 2) {
+            const int i = tid % dim;
+            const float g = s.g[t][i], k = s.k[t][i];
+            s.q[t][i] *= __expf(g);
+            s.k[t][i] = k * __expf(g);
+            s.v[t][i] = k * __expf(s.g[chunk - 1][i] - g);
+        }
+        __syncthreads();
+        q = fragment(s.q, col, lane);
+        k = fragment(s.k, col, lane);
+        tile.q[warp][lane] = q;
+        tile.k[warp][lane] = k;
+        auto wt = fragment(s.v, col, lane);
+        tile.w[warp][lane] = {transpose(wt.x), transpose(wt.z), transpose(wt.y), transpose(wt.w)};
+    }
     __syncthreads();  // Reuse q and v scratch for the per-warp QK/KK partials.
     // K/D = W / D_last would divide tiny BF16 values. Instead form it
     // directly from the FP32 K*D, keeping the two multiplications separate.
     #pragma unroll
     for (int side = 0; side < 2; ++side) {
-        const int t = lane / 4 + 8 * side, i = col + (lane % 4) * 2;
-        float r[4];
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int v = i + (j / 2) * 8 + j % 2;
-            float inv = __expf(-s.g[t][v]);
-            r[j] = (s.k[t][v] * inv) * inv;
+        uint2 key;
+        if constexpr (Packed) {
+            key = keys[side];
+        } else {
+            const int t = lane / 4 + 8 * side, i = col + (lane % 4) * 2;
+            float r[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int v = i + (j / 2) * 8 + j % 2;
+                float inv = __expf(-s.g[t][v]);
+                r[j] = (s.k[t][v] * inv) * inv;
+            }
+            key = {pack(r[0], r[1]), pack(r[2], r[3])};
         }
-        uint2 key{pack(r[0], r[1]), pack(r[2], r[3])};
         s.qk[warp][side][lane] = mma(q, key, {});
         s.kk[warp][side][lane] = mma(k, key, {});
     }
@@ -356,13 +409,15 @@ __global__ void propagate(Arguments a, const Tile* __restrict__ tiles, int nchun
     }
 }
 
+template<bool Packed>
 __global__ void finish(Arguments a) {
     const int id = blockIdx.x * 4 + threadIdx.x / 32;
     if (id >= a.batch * a.steps * a.heads) return;
     const int lane = threadIdx.x % 32;
     auto offset = idx(id) * dim + lane * 4;
     float4 y = load4(a.output + offset);
-    float4 g = load4(a.g + offset);
+    const idx extra = Packed ? idx(id / a.heads) * 3 * a.heads * dim : 0;
+    float4 g = load4(a.g + offset + extra);
     const auto w = reinterpret_cast<const float4*>(a.norm)[lane];
     float sum = y.x * y.x + y.y * y.y + y.z * y.z + y.w * y.w;
     const float inv = rsqrtf(warp_sum(sum) / dim + rms_eps);
@@ -378,7 +433,7 @@ __global__ void finish(Arguments a) {
         #pragma unroll
         for (int j = 0; j < 3; ++j)
             a.history[(base + j) * a.heads * dim + channel] =
-                raw(a, b, slot, part, a.steps + j - 3, channel);
+                raw<Packed>(a, b, slot, part, a.steps + j - 3, channel);
     }
 }
 }  // namespace
@@ -389,8 +444,8 @@ extern "C" std::size_t cloudsllm_kda_workspace(int batch, int steps, int heads) 
     return std::size_t(batch) * ((steps + chunk - 1) / chunk) * heads * sizeof(Tile);
 }
 
-extern "C" cudaError_t cloudsllm_kda_prefill(Arguments a, void* workspace,
-                                            std::size_t bytes, cudaStream_t stream) {
+template<bool Packed>
+static cudaError_t run_prefill(Arguments a, void* workspace, std::size_t bytes, cudaStream_t stream) {
     auto required = cloudsllm_kda_workspace(a.batch, a.steps, a.heads);
     if (!required || !workspace || (reinterpret_cast<std::uintptr_t>(workspace) & 15) ||
         bytes < required || a.journal || !a.q || !a.k || !a.v || !a.f || !a.g || !a.b ||
@@ -400,15 +455,31 @@ extern "C" cudaError_t cloudsllm_kda_prefill(Arguments a, void* workspace,
     if (((address(a.conv) | address(a.dt_bias) | address(a.norm)) & 15) ||
         ((address(a.q) | address(a.k) | address(a.v) | address(a.f) | address(a.g) |
           address(a.history) | address(a.output)) & 7)) return cudaErrorInvalidValue;
+    if constexpr (Packed) {
+        const std::size_t field = a.heads * dim * sizeof(bf);
+        if (!prefill_shape(a.batch, a.steps, a.heads) ||
+            address(a.k) != address(a.q) + field || address(a.v) != address(a.q) + field * 2 ||
+            address(a.g) != address(a.q) + field * 3) return cudaErrorInvalidValue;
+    }
     auto* tiles = reinterpret_cast<Tile*>(workspace);
     const int chunks = (a.steps + chunk - 1) / chunk;
-    prepare<<<a.batch * a.heads * chunks, 256, 0, stream>>>(a, tiles, chunks);
+    prepare<Packed><<<a.batch * a.heads * chunks, 256, 0, stream>>>(a, tiles, chunks);
     auto err = cudaGetLastError();
     if (err != cudaSuccess) return err;
     propagate<<<a.batch * a.heads * (dim / 8), 128, 0, stream>>>(a, tiles, chunks);
     err = cudaGetLastError();
     if (err != cudaSuccess) return err;
-    finish<<<(a.batch * a.steps * a.heads + 3) / 4, 128, 0, stream>>>(a);
+    finish<Packed><<<(a.batch * a.steps * a.heads + 3) / 4, 128, 0, stream>>>(a);
     return cudaGetLastError();
+}
+
+extern "C" cudaError_t cloudsllm_kda_prefill(Arguments a, void* workspace,
+                                            std::size_t bytes, cudaStream_t stream) {
+    return run_prefill<false>(a, workspace, bytes, stream);
+}
+
+extern "C" cudaError_t cloudsllm_kda_packed(Arguments a, void* workspace,
+                                           std::size_t bytes, cudaStream_t stream) {
+    return run_prefill<true>(a, workspace, bytes, stream);
 }
 }  // namespace cloudsllm::kda

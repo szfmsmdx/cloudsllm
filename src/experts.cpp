@@ -1,5 +1,6 @@
 #include "cloudsllm/experts.hpp"
 #include "cloudsllm/gate_rows.hpp"
+#include "cloudsllm/decode_gate.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/moe.cuh"
 #include "cloudsllm/weights.hpp"
@@ -186,7 +187,8 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
 bool Experts::fp32_latent() const { return fi_ && fi_->fp32_latent(); }
 #endif
 
-at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent) const {
+at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed,
+                            const at::Tensor& latent, bool verify_five) const {
     auto dtype = at::kBFloat16;
     int step = layout_==Layout::prefill ? moe::PrefillRoutingPlan::capacity : tile;
 #ifdef CLOUDSLLM_USE_FLASHINFER
@@ -206,8 +208,31 @@ at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, con
     timing::mark(timing::Stage::projection);
     at::NoTF32Guard exact_router;
     auto [start, count] = GateRows::configured().slice(tokens, group.rank());
-    auto input = count == tokens ? normed : normed.narrow(0, start, count);
-    auto scores = at::mm(input.to(at::kFloat), gate_.t()).sigmoid_();
+    const auto shard = DecodeGate::configured().plan(tokens,verify_five);
+    if (shard.parts && !shard.columns) {
+        count = shard.block;
+        start = group.rank()%shard.parts * count;
+    }
+    auto rows = [&]() {
+        if (count == tokens) return normed;
+        // Equal-size NCCL slices for ragged batches. The first tokens rows
+        // are live. Copies from the prefix are discarded before expert dispatch.
+        int valid = std::clamp(int(tokens)-start,0,count);
+        if (!valid) return normed.narrow(0,0,count);
+        auto local_rows = normed.narrow(0,start,valid);
+        return valid == count ? local_rows :
+            at::cat({local_rows,normed.narrow(0,0,count-valid)},0);
+    };
+    auto input = rows();
+    auto weight = shard.columns ?
+        gate_.narrow(0,group.rank()%shard.parts*shard.block,shard.block) : gate_;
+    auto scores = at::mm(input.to(at::kFloat),weight.t()).sigmoid_();
+    if (shard.columns) {
+        // Gather the complete global expert order before top-k, including
+        // the original tie policy. Never rank local columns independently.
+        auto slabs = group.gather(scores).narrow(0,0,shard.parts);
+        scores = slabs.transpose(0,1).contiguous().view({tokens,moe::experts});
+    }
     timing::mark(timing::Stage::router);
     // Bias affects the top-k selection only. Normalize over all 16 global IDs
     // before suppressing experts that belong to the other EP group.
@@ -216,13 +241,14 @@ at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, con
     mixing.div_(mixing.sum(1, true));
     if (count != tokens) {
         // Expert IDs 0..895 are exact in FP32. One collective transports
-        // both ID and weight rows. Ranks 4..7 mirror ranks 0..3.
+        // both ID and weight rows. Only the first replica is needed.
         auto routes = at::cat({ids.to(at::kFloat), mixing}, 1);
         auto all = group.gather(routes).view({-1, 2*moe::topk}).narrow(0, 0, tokens);
         ids = all.narrow(1, 0, moe::topk).to(at::kLong).contiguous();
         mixing = all.narrow(1, moe::topk, moe::topk).contiguous();
     }
-    if (timing::active) timing::sample_routes(ids,count==tokens?0:int(count));
+    if (timing::active)
+        timing::sample_routes(ids,count==tokens?0:count,shard.columns?shard.block:0);
     if (profile_layer_) profile_routes(profile_layer_, ids,step);
 #ifdef CLOUDSLLM_USE_FLASHINFER
     if (fi_) {

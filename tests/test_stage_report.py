@@ -49,6 +49,14 @@ class TrafficTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 estimate(dict(self.row, **bad), self.measured)
 
+    def test_column_sharded_router(self):
+        for cols in (112,224,448):
+            report = estimate(dict(self.row, gate_gather_cols=cols), self.measured)
+            self.assertEqual(report["gate_gather_bus_gb"], 240*cols*4*7*92/1e9)
+        for bad in (dict(gate_gather_cols=64), dict(gate_gather_cols=112, gate_gather_rows=60)):
+            with self.assertRaises(ValueError):
+                estimate(dict(self.row, **bad), self.measured)
+
     def test_rates_and_event_checks(self):
         lines = [json.dumps(dict(name=name, unit=unit, rates=[self.measured[k]]*8))
                  for k, (name, unit) in RATE_NAMES.items()]

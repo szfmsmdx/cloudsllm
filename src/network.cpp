@@ -1,11 +1,14 @@
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/reduce.hpp"
+#include "cloudsllm/ffn_rows.hpp"
 #include "cloudsllm/checkpoint.hpp"
 #include <cstdlib>
 #include "cloudsllm/paged.hpp"
 #include "cloudsllm/experts.hpp"
 #include "cloudsllm/gate_rows.hpp"
+#include "cloudsllm/decode_gate.hpp"
 #include "cloudsllm/kda.cuh"
+#include "cloudsllm/kda_opt.hpp"
 #include "cloudsllm/kda_prefill.cuh"
 #include "cloudsllm/ops.cuh"
 #include "cloudsllm/weights.hpp"
@@ -68,6 +71,8 @@ struct Parallel::Impl {
     ncclComm_t comm = nullptr;
     std::unique_ptr<PeerReduce> peer;
     int rank;
+    int ffn_rows = 0;
+    ~Impl() { if (comm) ncclCommDestroy(comm); }
 };
 Parallel::Parallel(const std::string& id, int rank) : impl_(std::make_unique<Impl>()) {
     ncclUniqueId key;
@@ -75,6 +80,17 @@ Parallel::Parallel(const std::string& id, int rank) : impl_(std::make_unique<Imp
     std::memcpy(key.internal, id.data(), id.size());
     impl_->rank = rank;
     check(ncclCommInitRank(&impl_->comm, tp, key, rank));
+    // One control collective at startup, even for ranks with no setting.
+    // A mismatched rank must not silently choose a different collective.
+    impl_->ffn_rows = ffn::parse_rows(std::getenv("CLOUDSLLM_FFN_RS"));
+    auto opts = at::TensorOptions().device(at::kCUDA,rank).dtype(at::kInt);
+    auto modes = gather(at::full({1},impl_->ffn_rows,opts)).cpu();
+    auto values = modes.const_data_ptr<int>();
+    for (int i=0; i<tp; ++i)
+        TORCH_CHECK(impl_->ffn_rows>=0 && values[i]==impl_->ffn_rows,
+                    "Set CLOUDSLLM_FFN_RS identically on all ranks to 0 or a subset of 240,2048,4096");
+    if (!rank && impl_->ffn_rows)
+        std::cerr << "FFN reduce-scatter rows=" << std::getenv("CLOUDSLLM_FFN_RS") << "\n";
     if (auto* size=std::getenv("CLOUDSLLM_PEER_MIB")) {
         int mib=std::stoi(size);
         TORCH_CHECK(mib>=0 && mib<=1024);
@@ -84,7 +100,7 @@ Parallel::Parallel(const std::string& id, int rank) : impl_(std::make_unique<Imp
         }
     }
 }
-Parallel::~Parallel() { if (impl_->comm) ncclCommDestroy(impl_->comm); }
+Parallel::~Parallel() = default;
 int Parallel::rank() const { return impl_->rank; }
 void Parallel::reduce(Tensor& x) const {
     check_data(rank(), x);
@@ -114,6 +130,70 @@ Tensor Parallel::gather(const Tensor& x) const {
                         nccl_type(x.scalar_type()), impl_->comm, stream()));
     return y;
 }
+
+bool Parallel::shard_ffn(std::int64_t rows) const {
+    return impl_->ffn_rows & ffn::row_bit(rows);
+}
+Tensor Parallel::reduce_scatter(Tensor& x) const {
+    check_data(rank(),x);
+    TORCH_CHECK(x.dim() >= 2 && x.size(0) == tp);
+    auto local = x.select(0,rank());
+    check(ncclReduceScatter(x.const_data_ptr(), local.mutable_data_ptr(), local.numel(),
+                            nccl_type(x.scalar_type()), ncclSum, impl_->comm, stream()));
+    return local;
+}
+void Parallel::gather_into(Tensor& x) const {
+    check_data(rank(),x);
+    TORCH_CHECK(x.dim() >= 2 && x.size(0) == tp);
+    auto local = x.select(0,rank());
+    check(ncclAllGather(local.const_data_ptr(), x.mutable_data_ptr(), local.numel(),
+                        nccl_type(x.scalar_type()), impl_->comm, stream()));
+}
+
+namespace ffn {
+Tensor combine(const Parallel& group, const Tensor& out, const Tensor& shared,
+               const Tensor& norm, const Tensor& expand, bool shard) {
+    if (!shard) {
+        // One collective. FP32 routed sums and partial shared outputs have
+        // different row widths, so use a flat buffer rather than row padding.
+        auto flat = at::cat({out.flatten(),shared.flatten().to(at::kFloat)});
+        group.reduce(flat);
+        timing::mark(timing::Stage::reduce);
+        auto reduced = flat.narrow(0,0,out.numel()).view_as(out);
+        auto common = flat.narrow(0,out.numel(),shared.numel()).view_as(shared);
+        return project(rms(reduced,norm),expand).add_(common.to(at::kBFloat16));
+    }
+    const auto tokens = out.size(0);
+    if (timing::active) timing::sample_ffn_scatter();
+    TORCH_CHECK(group.shard_ffn(tokens) && tokens%tp==0 && out.dim()==2 && shared.dim()==2 &&
+                out.size(1)==3584 && shared.size(0)==tokens && shared.size(1)==width &&
+                out.scalar_type()==at::kFloat && shared.scalar_type()==at::kBFloat16 &&
+                norm.numel()==3584 && expand.sizes()==at::IntArrayRef({width,3584}));
+    check_data(group.rank(),out);
+    check_data(group.rank(),shared);
+    const auto rows = tokens / tp;
+    const auto routed = out.numel() / tp, common = shared.numel() / tp;
+    // Rank-major blocks: all routed rows for this rank, then the matching
+    // shared rows. Convert directly into the packed FP32 destination.
+    auto send = at::empty({tp,routed+common},out.options());
+    send.narrow(1,0,routed).copy_(out.view({tp,routed}));
+    send.narrow(1,routed,common).copy_(shared.view({tp,common}));
+    auto local = group.reduce_scatter(send);
+    timing::mark(timing::Stage::reduce);
+
+    auto reduced = local.narrow(0,0,routed).view({rows,-1});
+    auto residual = local.narrow(0,routed,common).view({rows,width});
+    auto result = at::empty({tp,rows,width},shared.options());
+    auto mine = result.select(0,group.rank());
+    at::mm_out(mine,rms(reduced,norm),expand.t());
+    // Match both BF16 casts before the add. Bias fusion changes rounding.
+    mine.add_(residual.to(at::kBFloat16));
+    timing::mark(timing::Stage::projection);
+    group.gather_into(result);
+    timing::mark(timing::Stage::reduce);
+    return result.view_as(shared);
+}
+} // namespace ffn
 
 namespace {
 struct MixNorm {
@@ -165,7 +245,7 @@ struct FeedForward {
 #endif
         }
     }
-    Tensor run(const Tensor& x, const Parallel& group) const {
+    Tensor run(const Tensor& x, const Parallel& group, bool verify_five) const {
         timing::mark(timing::Stage::residual);
         auto gu = project(x,gate_up);
         auto act = at::empty({x.size(0),down.size(1)},x.options());
@@ -177,19 +257,12 @@ struct FeedForward {
         }
 #ifdef CLOUDSLLM_USE_FLASHINFER
         auto out = routed->forward(group,x,routed->fp32_latent()
-            ? at::mm(x,reduce_in.t(),at::kFloat) : project(x,reduce_in));
+            ? at::mm(x,reduce_in.t(),at::kFloat) : project(x,reduce_in),verify_five);
 #else
-        auto out = routed->forward(group,x,project(x,reduce_in));
+        auto out = routed->forward(group,x,project(x,reduce_in),verify_five);
 #endif
         timing::mark(timing::Stage::experts);
-        // One collective. FP32 routed sums and partial shared outputs have
-        // different row widths, so use a flat buffer rather than row padding.
-        auto flat = at::cat({out.flatten(),shared.flatten().to(at::kFloat)});
-        group.reduce(flat);
-        timing::mark(timing::Stage::reduce);
-        auto reduced = flat.narrow(0,0,out.numel()).view_as(out);
-        auto common = flat.narrow(0,out.numel(),shared.numel()).view_as(shared);
-        return project(rms(reduced,norm),expand).add_(common.to(at::kBFloat16));
+        return ffn::combine(group,out,shared,norm,expand,group.shard_ffn(out.size(0)));
     }
 };
 
@@ -197,6 +270,7 @@ struct Recurrent {
     Tensor qkvg, f_a, f_b, beta, output, conv, decay, bias, norm;
     Tensor state, history, q, k, v, journal;
     kda::Arguments args{};
+    kda::Options opt = kda::Options::configured();
     Recurrent(const Weights& w, const std::string& p) {
         // Rows are grouped by projection so four outputs share a single GEMM.
         std::vector<Tensor> mats, filters;
@@ -222,7 +296,11 @@ struct Recurrent {
         history = at::zeros({b,3,3,heads,128},qkvg.options());
     }
     Tensor run(const Tensor& x, int b, int t, bool verify, const Tensor& slots, bool chunked) {
-        auto z = project(x,qkvg).view({b*t,4,heads*128}).transpose(0,1).contiguous();
+        const bool packed = opt.prefill(chunked,verify,b,t,heads);
+        auto z = project(x,qkvg).view({b*t,4,heads*128});
+        if (!packed) z = z.transpose(0,1).contiguous();
+        const auto* raw = ptr(z);
+        const int64_t stride = int64_t(packed ? 1 : b*t) * heads * 128;
         auto f = project(project(x,f_a),f_b);
         auto logits = project(x,beta);
         auto y = at::empty_like(f);
@@ -230,7 +308,7 @@ struct Recurrent {
             q = z[0]; k = z[1]; v = z[2];
             journal = at::empty({b,t,heads,3,128},state.options());
         }
-        args = {ptr(z[0]),ptr(z[1]),ptr(z[2]),ptr(f),ptr(z[3]),ptr(logits),
+        args = {raw,raw+stride,raw+2*stride,ptr(f),raw+3*stride,ptr(logits),
                 conv.data_ptr<float>(),decay.data_ptr<float>(),bias.data_ptr<float>(),
                 norm.data_ptr<float>(),state.data_ptr<float>(),ptr(history),ptr(y),
                 verify ? journal.data_ptr<float>() : nullptr,b,t,heads,slots.defined() ? slots.const_data_ptr<int>() : nullptr};
@@ -238,13 +316,19 @@ struct Recurrent {
             auto bytes = kda::cloudsllm_kda_workspace(b,t,heads);
             TORCH_CHECK(bytes>0, "Invalid KDA workspace");
             auto workspace = at::empty({int64_t(bytes)},x.options().dtype(at::kByte));
-            C10_CUDA_CHECK(kda::cloudsllm_kda_prefill(args,workspace.data_ptr(),bytes,stream()));
-        } else C10_CUDA_CHECK(kda::cloudsllm_kda_forward(args,stream()));
+            auto launch = packed ? kda::cloudsllm_kda_packed : kda::cloudsllm_kda_prefill;
+            C10_CUDA_CHECK(launch(args,workspace.data_ptr(),bytes,stream()));
+        } else {
+            auto launch = opt.verify(verify,b,t,heads) ? kda::cloudsllm_kda_verify5
+                                                       : kda::cloudsllm_kda_forward;
+            C10_CUDA_CHECK(launch(args,stream()));
+        }
         return project(y,output);
     }
     void commit(const Tensor& keep, const Tensor& invalid) {
-        C10_CUDA_CHECK(kda::cloudsllm_kda_commit(args,keep.data_ptr<int>(),
-                                                 invalid.data_ptr<int>(),stream()));
+        auto launch = opt.commit(args.batch,args.steps,args.heads) ? kda::cloudsllm_kda_replay4
+                                                                     : kda::cloudsllm_kda_commit;
+        C10_CUDA_CHECK(launch(args,keep.data_ptr<int>(),invalid.data_ptr<int>(),stream()));
         journal = q = k = v = Tensor();
         args = {};
     }
@@ -343,6 +427,19 @@ struct Network::Impl {
                     "rows4:4096 or rows4:2048,4096 on all eight ranks");
         if (!w.rank() && gate.code())
             std::cerr << "FP32 router row sharding parts=4 mode=" << gate.code() << "\n";
+        const auto decode = DecodeGate::configured();
+        auto setting = at::full({1},decode.code(),head.options().dtype(at::kLong));
+        auto selections = group->gather(setting).cpu();
+        TORCH_CHECK(decode.agreed({selections.const_data_ptr<std::int64_t>(),tp}),
+                    "Inconsistent or unsupported CLOUDSLLM_DECODE_GATE. Supply one identical "
+                    "list of 5*B rows on all eight ranks, e.g. rows4:240 or 0");
+        if (!w.rank() && decode.code())
+            std::cerr << "FP32 verify gate " << std::getenv("CLOUDSLLM_DECODE_GATE") << "\n";
+        auto kda_opt = kda::Options::configured();
+        TORCH_CHECK(kda_opt.mask >= 0, "CLOUDSLLM_KDA_OPT must be 0 or a comma-separated "
+                                      "subset of prefill,verify,commit");
+        if (!w.rank() && kda_opt.mask)
+            std::cerr << "Optional KDA mode mask=" << kda_opt.mask << "\n";
         layers.reserve(n);
         for (int i=0; i<n; ++i) {
             layers.emplace_back(w,i,"model.layers."+std::to_string(i)+".");
@@ -487,7 +584,7 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
             blocks.push_back(partial);
             partial = attention;
         } else partial = partial + attention;
-        auto feed = l.ffn.run(l.post.run(blocks,partial),*m.group);
+        auto feed = l.ffn.run(l.post.run(blocks,partial),*m.group,verify && t==5);
         partial.add_(feed);
         timing::mark(timing::Stage::projection);
     }

@@ -23,7 +23,8 @@ struct Experts {
     bool fp32_latent() const;
 #endif
     // BF16 [T,7168] and [T,3584] on this rank -> local FP32 [T,3584].
-    at::Tensor forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent) const;
+    at::Tensor forward(const Parallel& group, const at::Tensor& normed,
+                       const at::Tensor& latent, bool verify_five = false) const;
 
 private:
     enum class Layout { original, tiled, panel, prefill };

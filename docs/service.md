@@ -74,6 +74,7 @@ torchrun --standalone --nproc-per-node=8 tools/serve.py \
 | `CLOUDSLLM_REFILL=1` | 允许一组长输入尚未完成时按队列顺序补空位。每推进一次正文最多补入一组，已有尾段先处理完。保留原活跃上限和整条请求的页预算 |
 | `CLOUDSLLM_LONG_PREFILL` | 按本轮起点加总预算估计最长跨度。跨度超过 262144 时默认上限 1024 行。设为 2048 时，跨度不超过 524288 可用 2048 行。设为 4096 时，这一档可用 4096 行，更长时最多用 2048 行。仍受 `--prefill-chunk` 约束，大档可能触发全量交换 |
 | `--dp-draft` | 草稿状态在 8 卡上复制，按真实请求行分配候选生成和块验证。通信补齐行只参加读取，不提交状态。随机数由 rank 0 在图外生成 |
+| `CLOUDSLLM_DRAFT_GRAPH_ROWS=6` | 仅录制 [DP8 草稿候选生成](draft-graph.md)。支持每卡 5 行、6 行或分别录制两张图，需 `--dp-draft --graphs 0` |
 | `--graphs N` | 给频繁出现的验证形状录制最多 N 个 CUDA Graph。批量精确匹配，跨度向上取整并按真实长度掩码。使用同一流串行重放，不允许重叠 |
 | `CLOUDSLLM_MOE_LAYOUT` | original、tiled、panel 或 prefill，详见 [MoE 实验](moe.md)。后三者在加载时转置存储，解码共享 tiled 路径 |
 | `CLOUDSLLM_TENSOR_GATE=rows4:2048,4096` | 仅当本次门控输入为 2048 或 4096 行时启用[四分片 FP32 路由](router-rows.md)。其他形状保持完整 FP32 投影 |

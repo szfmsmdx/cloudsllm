@@ -14,6 +14,8 @@ struct Mix {
     bf* normalized;
 };
 cudaError_t mix_norm(Mix inputs, int rows, cudaStream_t stream);
+// Diagnostic entry point; switches only the residual block kernel.
+cudaError_t mix_norm_cached(Mix inputs, int rows, cudaStream_t stream);
 cudaError_t situ(const bf* gate_up, bf* out, int rows, int width, cudaStream_t stream);
 cudaError_t normalize(const void* input, bool fp32, const bf* gamma, bf* out,
                       int rows, int width, int stride, cudaStream_t stream);

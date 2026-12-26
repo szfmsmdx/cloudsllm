@@ -2,6 +2,9 @@
 
 #include "cloudsllm/draft.hpp"
 
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <utility>
 
 namespace cloudsllm {
@@ -13,7 +16,11 @@ class Parallel;
 // All ranks call the same operations in order on the current stream.
 class DistributedDraft {
 public:
-    DistributedDraft(Draft& draft, const Parallel& group) : draft_(draft), group_(group) {}
+    // Optional graph rows are local DP sizes, not the full client batch.
+    // Use one non-default CUDA stream for all operations on these objects.
+    DistributedDraft(Draft& draft, const Parallel& group, std::string graph_rows = "0");
+    ~DistributedDraft();
+    std::int64_t graph_replays(int rows) const;
 
     // Full-batch inputs: slot IDs [B], anchor IDs [B], FP32 uniforms [B,4].
     // Returns [B,4] proposal IDs for target inference, and the rank-local
@@ -32,8 +39,10 @@ public:
     void append(const at::Tensor& slots, const at::Tensor& features, const at::Tensor& counts) const;
 
 private:
+    struct Graphs;
     Draft& draft_;
     const Parallel& group_;
+    std::unique_ptr<Graphs> graphs_;
 };
 
 }  // namespace cloudsllm
