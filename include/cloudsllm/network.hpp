@@ -1,0 +1,46 @@
+#pragma once
+
+#include <ATen/core/Tensor.h>
+#include <memory>
+#include <string>
+#include <utility>
+
+namespace cloudsllm {
+
+class Weights;
+std::string unique_id();
+
+class Parallel {
+public:
+    Parallel(const std::string& id, int rank);
+    ~Parallel();
+    int rank() const;
+    void reduce(at::Tensor& x) const;
+    void broadcast(at::Tensor x) const;
+    at::Tensor gather(const at::Tensor& x) const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// The probe path uses one stream per rank, with persistent per-request state.
+// All ranks call the same operations in the same order.
+class Network {
+public:
+    Network(const Weights& weights, std::shared_ptr<Parallel> group, int layers);
+    ~Network();
+    void reset(int batch, int capacity);
+    // Returns [B,logit_rows,vocab] logits and optionally [B,T,6,H] DFlash2 features.
+    std::pair<at::Tensor,at::Tensor> forward(at::Tensor ids, int span, bool verify,
+                                             bool features, bool last_only);
+    void commit(at::Tensor keep);
+    at::Tensor lengths() const;
+    at::Tensor error() const;
+    at::Tensor embed() const;
+    at::Tensor head() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace cloudsllm
