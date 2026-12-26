@@ -16,13 +16,12 @@ python3 tests/index_bench.py build/libdcp.so
 python3 tests/select_check.py --library "$LIB" --bench
 python3 tests/nucleus_check.py --library "$LIB" --bench
 python3 tests/stage_check.py --library "$LIB"
-python3 tests/router_check.py "$MODEL"
 python3 tests/compact_attention_check.py --library "$LIB" --graph
 ```
 
 - 检索测试逐项核对 8 个所有者的写入、FP8 读回、索引分数与行掩码。基数选择覆盖全屏蔽、临界并列、混合长短行和 1M 上下文。只要结果读取了未写入的尾部，填入的正无穷就会触发错误。
 - 主机测试置换 GPU 帧和主机页，搬运 24 层全部 KV 和索引键，覆盖原缓冲后再逐字节核对。设备到主机和主机到设备分别记录时间。
-- 门控测试读 3 层真实权重，输入为合成隐藏态。核对概率偏差并单独报告 top-16 专家集合不同的行数。矩阵耗时不含路由后的专家计算。
+- [四分片 FP32 门控](router-rows.md)使用单独的八卡差分测试。旧的单卡 `python3 tests/router_check.py "$MODEL"` 只用于复查 BF16 乘法候选的误差。该候选未通过概率阈值，服务端已禁用。
 - 其他独立测试见 [MoE](moe.md)、[注意力](compact-attention.md)和 [IPC 归约](../tests/reduce_notes.md)。
 
 ## 全网长输入

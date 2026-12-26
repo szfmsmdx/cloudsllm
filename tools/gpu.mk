@@ -8,6 +8,9 @@ TORCH ?= $(SITE)/torch
 NCCL ?= $(SITE)/nvidia/nccl
 ARCH ?= sm_103a
 OUT ?= build/gpu
+ifeq ($(FLASHINFER),1)
+override OUT := $(OUT)/flashinfer
+endif
 COMMON := -Iinclude -std=c++20 -O3
 HOST := $(COMMON) -fPIC -fopenmp -fvisibility=hidden -I$(PYINC) -I$(TORCH)/include \
         -I$(TORCH)/include/torch/csrc/api/include -I$(CUDA_HOME)/include -I$(NCCL)/include
@@ -23,3 +26,6 @@ $(OUT)/%.o: src/%.cu
 	@mkdir -p $(OUT)
 	$(NVCC) $(COMMON) -arch=$(ARCH) -Xcompiler=-fPIC --expt-relaxed-constexpr -lineinfo -MMD -c $< -o $@
 -include $(OBJECTS:.o=.d)
+ifeq ($(FLASHINFER),1)
+include tools/flashinfer.mk
+endif

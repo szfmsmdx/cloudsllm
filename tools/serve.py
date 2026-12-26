@@ -55,8 +55,6 @@ def main():
     os.umask(0o077)
     group, rank = rendezvous()
     torch.set_num_threads(4)
-    if os.environ.get("CLOUDSLLM_TENSOR_GATE") == "1":
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
         torch.manual_seed(args.seed)
         start = time.monotonic()

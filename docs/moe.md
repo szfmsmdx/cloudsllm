@@ -2,6 +2,8 @@
 
 在一个 B300 上测量 Kimi K3.1 Pro 单层的路由专家计算。输入是路由分支降维得到的 3584 维向量、每个 token 选出的 16 个专家编号及其组合权重。输出是 3584 维 FP32 向量，供后续归并、[归一化和升维](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_10x__default/modeling.py#L11-L14)使用。测量不含路由器、共享专家、分发通信、升降维、模型加载和投机接受。
 
+另有[可选 FlashInfer 后端](flashinfer.md)，支持单独构建和分片数值对比。
+
 ## 编译与运行
 
 在项目根目录用 CUDA 13.0 编译。每次运行生成 896 个专家的合成权重，权重和尺度占约 15.72 GB。建议单卡至少有 18 GB 可用显存。

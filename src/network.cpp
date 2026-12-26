@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "cloudsllm/paged.hpp"
 #include "cloudsllm/experts.hpp"
+#include "cloudsllm/gate_rows.hpp"
 #include "cloudsllm/kda.cuh"
 #include "cloudsllm/kda_prefill.cuh"
 #include "cloudsllm/ops.cuh"
@@ -155,6 +156,13 @@ struct FeedForward {
             norm = w.get(moe+"routed_expert_norm.weight");
             expand = w.get(moe+"routed_expert_up_proj.weight");
             routed.emplace(w,layer);
+#ifdef CLOUDSLLM_USE_FLASHINFER
+            if (routed->fp32_latent())
+                TORCH_CHECK(gate_up.scalar_type()==at::kBFloat16 && down.scalar_type()==at::kBFloat16 &&
+                            reduce_in.scalar_type()==at::kBFloat16 && reduce_in.size(0)==3584 &&
+                            reduce_in.size(1)==7168 && norm.numel()==3584,
+                            "FI front requires dense BF16 shared and latent projections");
+#endif
         }
     }
     Tensor run(const Tensor& x, const Parallel& group) const {
@@ -167,7 +175,12 @@ struct FeedForward {
             group.reduce(shared);
             return shared;
         }
-        auto out = routed->forward(x,project(x,reduce_in));
+#ifdef CLOUDSLLM_USE_FLASHINFER
+        auto out = routed->forward(group,x,routed->fp32_latent()
+            ? at::mm(x,reduce_in.t(),at::kFloat) : project(x,reduce_in));
+#else
+        auto out = routed->forward(group,x,project(x,reduce_in));
+#endif
         timing::mark(timing::Stage::experts);
         // One collective. FP32 routed sums and partial shared outputs have
         // different row widths, so use a flat buffer rather than row padding.
@@ -320,6 +333,16 @@ struct Network::Impl {
         head = w.get("lm_head.weight");
         TORCH_CHECK(embedding.size(0) == vocab && embedding.size(1) == width &&
                     head.sizes() == embedding.sizes());
+        // All ranks must agree on which shapes insert a routing collective.
+        static_assert(GateRows::ranks == tp);
+        auto gate = GateRows::configured();
+        auto code = at::full({1}, gate.code(), head.options().dtype(at::kInt));
+        auto modes = group->gather(code).cpu();
+        TORCH_CHECK(gate.agreed(std::span<const int>(modes.const_data_ptr<int>(), tp)),
+                    "Inconsistent or unsupported CLOUDSLLM_TENSOR_GATE. Use 0, rows4:2048, "
+                    "rows4:4096 or rows4:2048,4096 on all eight ranks");
+        if (!w.rank() && gate.code())
+            std::cerr << "FP32 router row sharding parts=4 mode=" << gate.code() << "\n";
         layers.reserve(n);
         for (int i=0; i<n; ++i) {
             layers.emplace_back(w,i,"model.layers."+std::to_string(i)+".");

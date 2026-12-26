@@ -27,6 +27,29 @@ python3 -m gateway.server --model-dir "$MODEL" --socket "$RUN/backend.sock"
 
 通过回环端口 8000 发送流式请求，7500 采集指标。请求格式和原生帧定义见[传输协议](../gateway/protocol.md)。压测结束后先关网关，再向 torchrun 发送 TERM，等待所有 rank 退出并确认显存释放。下一次使用新目录。
 
+## 长输入候选配置
+
+先按[可选 FlashInfer 构建](flashinfer.md)设置 `CLOUDSLLM_FI_LIB` 和 `CLOUDSLLM_FI_PACKAGE`，准备权重、索引和空的私有目录。下列命令复用上面的网关。每张卡对应的 230 GiB 主机内存上限包括 1024 个冷检查点，其余空间用于页换入换出。需要额外预留系统和回放客户端使用的内存。
+
+```sh
+export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+export PYTORCH_ALLOC_CONF=expandable_segments:True
+export PYTHONPATH="$CLOUDSLLM_FI_LIB:$PWD"
+export CLOUDSLLM_MOE_LAYOUT=flashinfer CLOUDSLLM_FI_PRECISION=k31
+export CLOUDSLLM_FI_ROUTE=k31 CLOUDSLLM_FI_REDUCTION=k31
+export CLOUDSLLM_TENSOR_GATE=rows4:2048,4096
+export CLOUDSLLM_RADIX_TOPK=1 CLOUDSLLM_RADIX_TOPP=1
+export CLOUDSLLM_TILED_INDEX=1 CLOUDSLLM_PUSH_SCORES=1 CLOUDSLLM_DSA=softmax
+torchrun --standalone --nproc-per-node=8 tools/serve.py \
+    --model "$MODEL" --index build/text.tsv \
+    --draft "$DRAFT" --draft-index build/draft.tsv --socket "$RUN/backend.sock" \
+    --active 48 --pages 159952 --states 240 --chunked --dp-draft --graphs 0 \
+    --host-gib 230 --host-checkpoints 1024 --prefill-chunk 4096 \
+    --prefill-batch 4 --decode-interval 4 --seed 42
+```
+
+初次联调用的底层 MoE 动态库来自固定对照镜像，与标准发行包的二进制不同。复现实验要记录实际加载的库与哈希，先运行单层和[整网诊断](diagnostics.md)。服务保持 `--graphs 0`。在 48 路、131072 个前缀 token 的一次合成输入诊断中，图回放与相同状态、相同随机数的普通执行只有 42 行完全一致。较短前缀下的成功结果无法证明长上下文正确。
+
 ## 状态与调度
 
 - 每个物理页对应 64 个逻辑位置，位置按序号模 8 分片。每个 rank 保存每页 8 行 FP8 紧凑 KV 以及 BF16 检索键。检索器跨卡交换分数，按全局 top-2048 选键，再通过 IPC 读取目标 KV。序列末尾不可见位置在打分和 softmax 时屏蔽。
@@ -51,7 +74,7 @@ python3 -m gateway.server --model-dir "$MODEL" --socket "$RUN/backend.sock"
 | `--dp-draft` | 草稿状态在 8 卡上复制，按真实请求行分配候选生成和块验证。通信补齐行只参加读取，不提交状态。随机数由 rank 0 在图外生成 |
 | `--graphs N` | 给频繁出现的验证形状录制最多 N 个 CUDA Graph。批量精确匹配，跨度向上取整并按真实长度掩码。使用同一流串行重放，不允许重叠 |
 | `CLOUDSLLM_MOE_LAYOUT` | original、tiled、panel 或 prefill，详见 [MoE 实验](moe.md)。后三者在加载时转置存储，解码共享 tiled 路径 |
-| `CLOUDSLLM_TENSOR_GATE=1` | BF16 原始门控权重与激活直接作乘法，FP32 累加和输出。禁用 BF16 低精度归约。需核对实际专家集合和偏差 |
+| `CLOUDSLLM_TENSOR_GATE=rows4:2048,4096` | 仅当本次门控输入为 2048 或 4096 行时启用[四分片 FP32 路由](router-rows.md)。其他形状保持完整 FP32 投影 |
 | `CLOUDSLLM_TILED_INDEX=1` | 相邻四个预填位置或五个验证位置复用一组检索键，其他形状使用逐行算子 |
 | `CLOUDSLLM_RADIX_TOPK=1` | 从交换得到的分片分数直接选出 2048 个位置。与全排序比较得分集合，并检查改变分片补齐宽度后相同键仍入选 |
 | `CLOUDSLLM_RADIX_TOPP=1` | 在 FP32 概率上用整型质量累加求 0.95 分位边界，保留临界并列。与全排序比较截止概率 |

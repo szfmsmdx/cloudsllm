@@ -301,8 +301,6 @@ def main():
         p.error("Unset simulated acceptance variables")
     group, rank = rendezvous()
     torch.set_num_threads(4)
-    if os.environ.get("CLOUDSLLM_TENSOR_GATE") == "1":
-        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
         torch.manual_seed(8831)
         probe = Probe(args, group, rank)

@@ -1,6 +1,11 @@
 #include "cloudsllm/experts.hpp"
+#include "cloudsllm/gate_rows.hpp"
+#include "cloudsllm/network.hpp"
 #include "cloudsllm/moe.cuh"
 #include "cloudsllm/weights.hpp"
+#ifdef CLOUDSLLM_USE_FLASHINFER
+#include "fi_native.hpp"
+#endif
 
 #include <ATen/ATen.h>
 #include "cloudsllm/timing.hpp"
@@ -103,14 +108,16 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
         if (std::strcmp(mode,"tiled")==0) layout_=Layout::tiled;
         else if (std::strcmp(mode,"panel")==0) layout_=Layout::panel;
         else if (std::strcmp(mode,"prefill")==0) layout_=Layout::prefill;
+#ifdef CLOUDSLLM_USE_FLASHINFER
+        else if (std::strcmp(mode,"flashinfer")==0) fi_=fi::Runtime::acquire(w.rank());
+#endif
         else TORCH_CHECK(std::strcmp(mode,"original")==0,"Unknown MoE layout");
     }
     const int tp = w.rank() % 4;
     const std::string base = "model.layers." + std::to_string(layer) + ".block_sparse_moe.";
     gate_ = w.get(base + "gate.weight");
     TORCH_CHECK(gate_.scalar_type()==at::kBFloat16);
-    auto* tensor_gate=std::getenv("CLOUDSLLM_TENSOR_GATE");
-    if (!tensor_gate || std::strcmp(tensor_gate,"1")) gate_=gate_.to(at::kFloat);
+    gate_ = gate_.to(at::kFloat);
     bias_ = w.get(base + "gate.e_score_correction_bias");
     TORCH_CHECK(gate_.dim() == 2 && gate_.size(0) == moe::experts && gate_.size(1) == width &&
                 bias_.dim() == 1 && bias_.size(0) == moe::experts && bias_.scalar_type() == at::kFloat,
@@ -150,11 +157,21 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
                 }
             }
         });
-        packed_.narrow(0, begin, chunk).copy_(p[slot], true);
-        scales_.narrow(0, begin, chunk).copy_(s[slot], true);
+#ifdef CLOUDSLLM_USE_FLASHINFER
+        if (fi_)
+            fi_->upload(begin,p[slot],s[slot],packed_,scales_);
+        else
+#endif
+        {
+            packed_.narrow(0, begin, chunk).copy_(p[slot], true);
+            scales_.narrow(0, begin, chunk).copy_(s[slot], true);
+        }
         check(cudaEventRecord(transfers[slot].done, stream.stream()));
     }
     for (auto& transfer : transfers) check(cudaEventSynchronize(transfer.done));
+#ifdef CLOUDSLLM_USE_FLASHINFER
+    if (fi_) fi_->preflight(packed_,scales_);
+#endif
     if (layout_!=Layout::original) {
         auto weights=at::empty_like(packed_), factors=at::empty_like(scales_);
         check(moe::prepare_tp4(packed_.const_data_ptr<uint8_t>(),scales_.const_data_ptr<uint8_t>(),
@@ -165,32 +182,55 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
     }
 }
 
-at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) const {
+#ifdef CLOUDSLLM_USE_FLASHINFER
+bool Experts::fp32_latent() const { return fi_ && fi_->fp32_latent(); }
+#endif
+
+at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent) const {
+    auto dtype = at::kBFloat16;
+    int step = layout_==Layout::prefill ? moe::PrefillRoutingPlan::capacity : tile;
+#ifdef CLOUDSLLM_USE_FLASHINFER
+    if (fp32_latent()) dtype = at::kFloat;
+    if (fi_) step = fi_->capacity();
+#endif
     TORCH_CHECK(normed.dim() == 2 && latent.dim() == 2 && normed.size(0) > 0 &&
                 normed.size(0) == latent.size(0) && normed.size(1) == width &&
                 latent.size(1) == moe::hidden && normed.scalar_type() == at::kBFloat16 &&
-                latent.scalar_type() == at::kBFloat16 && normed.device() == gate_.device() &&
-                latent.device() == gate_.device(), "Expected BF16 [T,7168] and [T,3584] on this rank");
+                latent.scalar_type() == dtype &&
+                normed.device() == gate_.device() && latent.device() == gate_.device(),
+                "Invalid Kimi router or latent input shape, device or precision");
     const auto stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(stream.device_index() == gate_.get_device(), "Wrong device for routed experts");
     const auto tokens = normed.size(0);
-    const int step = layout_==Layout::prefill ? moe::PrefillRoutingPlan::capacity : tile;
     const auto capacity = std::min<int64_t>(step, tokens);
     timing::mark(timing::Stage::projection);
     at::NoTF32Guard exact_router;
-    // Both inputs originate in BF16. Preserve FP32 output and accumulation
-    // without expanding the operands to FP32 on the tensor-core path.
-    auto scores = (gate_.scalar_type()==at::kBFloat16 ?
-                   at::mm(normed,gate_.t(),at::kFloat) :
-                   at::mm(normed.to(at::kFloat),gate_.t())).sigmoid_();
+    auto [start, count] = GateRows::configured().slice(tokens, group.rank());
+    auto input = count == tokens ? normed : normed.narrow(0, start, count);
+    auto scores = at::mm(input.to(at::kFloat), gate_.t()).sigmoid_();
     timing::mark(timing::Stage::router);
     // Bias affects the top-k selection only. Normalize over all 16 global IDs
     // before suppressing experts that belong to the other EP group.
     auto ids = std::get<1>((scores + bias_).topk(moe::topk, -1, true, true));
-    if (timing::active) timing::sample_routes(ids);
-    if (profile_layer_) profile_routes(profile_layer_, ids,step);
     auto mixing = scores.gather(1, ids);
     mixing.div_(mixing.sum(1, true));
+    if (count != tokens) {
+        // Expert IDs 0..895 are exact in FP32. One collective transports
+        // both ID and weight rows. Ranks 4..7 mirror ranks 0..3.
+        auto routes = at::cat({ids.to(at::kFloat), mixing}, 1);
+        auto all = group.gather(routes).view({-1, 2*moe::topk}).narrow(0, 0, tokens);
+        ids = all.narrow(1, 0, moe::topk).to(at::kLong).contiguous();
+        mixing = all.narrow(1, moe::topk, moe::topk).contiguous();
+    }
+    if (timing::active) timing::sample_routes(ids);
+    if (profile_layer_) profile_routes(profile_layer_, ids,step);
+#ifdef CLOUDSLLM_USE_FLASHINFER
+    if (fi_) {
+        // The FI launcher applies the EP offset. Feed all normalized global routes.
+        timing::mark(timing::Stage::router);
+        return fi_->run(packed_,scales_,latent,ids,mixing);
+    }
+#endif
     ids = at::where((ids >= first_) & (ids < first_ + local), ids - first_, -1).to(at::kInt);
     timing::mark(timing::Stage::router);
 
