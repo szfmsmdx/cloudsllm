@@ -74,6 +74,7 @@ std::string Statistics::prometheus() const {
     metric("host_io_seconds_total",host_io_us.load()/1e6);
     metric("host_checkpoints_saved_total",checkpoint_saves.load());
     metric("host_checkpoints_loaded_total",checkpoint_loads.load());
+    metric("host_checkpoint_io_seconds_total",checkpoint_io_us.load()/1e6);
     metric("snapshot_count",snapshot_count.load());
     metric("snapshot_evictions_total",snapshot_evictions.load());
     metric("prefill_passes_total",prefill_passes.load());

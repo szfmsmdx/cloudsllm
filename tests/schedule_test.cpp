@@ -13,20 +13,55 @@ int main() {
     same[2]={3840,4085};
     auto b=make_plan(same,2048,4);
     assert(b.rows.size()==1 && b.rows[0]==2 && b.steps==245 && b.final);
+    const auto medium=long_prefill("2048"),large=long_prefill("4096");
+    assert(long_prefill("")==long_prefill("0"));
+    try { (void)long_prefill("4097"); assert(false); } catch (const std::invalid_argument&) {}
+    same.fill({327680,500000});
+    assert(make_plan(same,4096,1).steps==1024);
+    assert(make_plan(same,4096,1,medium).steps==2048);
+    assert(make_plan(same,4096,1,large).steps==4096);
+    assert(make_plan(same,4096,4,medium).steps==512);
+    assert(row_limit(262144,long_prefill("0"))==4096);
+    assert(row_limit(524288,medium)==2048 && row_limit(524289,medium)==1024);
+    assert(row_limit(524288,large)==4096 && row_limit(1048576,large)==2048);
+    assert(can_admit(true,false,false,true) && !can_admit(false,false,false,false));
+    assert(can_admit(false,true,false,false) && !can_admit(false,true,true,false));
+    assert(!can_admit(false,true,false,true));
+    // With a continuous stream of one-token arrivals, the oldest body still
+    // advances after at most one intervening batch of tails.
+    Pending oldest{327680,393217};
+    bool filled=false;
+    for (int step=0;!oldest.tail();++step) {
+        assert(step<64);
+        std::vector<Pending> waiting{oldest};
+        if (can_admit(false,true,false,filled)) {
+            waiting.resize(4,Pending{0,1});
+            filled=true;
+        }
+        auto p=make_plan(waiting,4096,4,medium);
+        if (p.final) {
+            assert(p.rows.size()==3 && p.rows.front()==1);
+        } else {
+            assert(p.rows.front()==0 && p.steps==2048);
+            oldest.start+=p.steps;
+            filled=false;
+        }
+    }
     std::mt19937 rng(23921);
     for (int run=0;run<600;++run) {
         std::vector<Pending> requests;
         int n=1+rng()%48;
         int64_t pending=0;
         for (int i=0;i<n;++i) {
-            int start=(rng()%1024)*256;
+            int start=(rng()%4064)*256;
             int length=start+1+rng()%8000;
             requests.push_back({start,length});
             pending+=length-start;
         }
         while (!requests.empty()) {
             int budget=64+rng()%8000, limit=1+rng()%48;
-            auto p=make_plan(requests,budget,limit);
+            auto mode=static_cast<LongPrefill>(run%3);
+            auto p=make_plan(requests,budget,limit,mode);
             assert(!p.rows.empty() && p.steps>0 && int(p.rows.size())<=limit);
             assert(int(p.rows.size())*p.steps<=budget);
             std::size_t next=0;
@@ -35,6 +70,7 @@ int main() {
                 next=index+1;
                 auto& r=requests[index];
                 assert(p.steps<=r.remaining());
+                assert(int(p.rows.size())*p.steps<=row_limit(r.start+budget,mode));
                 r.start+=p.steps;
                 pending-=p.steps;
                 assert((r.start==r.length)==p.final);

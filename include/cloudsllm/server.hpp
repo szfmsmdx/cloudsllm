@@ -15,7 +15,7 @@ struct Statistics {
         prompts{}, cached{}, generated{}, prefill{}, verify{}, wait_us{}, admitted{}, ttft_us{},
         first_tokens{}, rejected{}, evictions{}, prefill_passes{}, prefill_requests{}, decode_passes{},
         decode_time_us{}, prefill_time_us{}, protocol_errors{}, metrics_errors{};
-    std::atomic<uint64_t> host_writes{},host_reads{},host_io_us{},
+    std::atomic<uint64_t> host_writes{},host_reads{},host_io_us{},checkpoint_io_us{},
         checkpoint_saves{},checkpoint_loads{},snapshot_count{},snapshot_evictions{};
     std::array<std::atomic<uint64_t>,5> kept{};
     std::string prometheus() const;

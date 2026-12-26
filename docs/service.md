@@ -71,6 +71,8 @@ torchrun --standalone --nproc-per-node=8 tools/serve.py \
 | 参数 | 行为与核验 |
 |---|---|
 | `--prefill-batch 4` | 在总预填预算内一次处理最多四行。行长相同，不填充虚假 token，先完成到达快照边界的尾段。解码批量小于活跃上限的四分之一时，每轮允许一次预填 |
+| `CLOUDSLLM_REFILL=1` | 允许一组长输入尚未完成时按队列顺序补空位。每推进一次正文最多补入一组，已有尾段先处理完。保留原活跃上限和整条请求的页预算 |
+| `CLOUDSLLM_LONG_PREFILL` | 按本轮起点加总预算估计最长跨度。跨度超过 262144 时默认上限 1024 行。设为 2048 时，跨度不超过 524288 可用 2048 行。设为 4096 时，这一档可用 4096 行，更长时最多用 2048 行。仍受 `--prefill-chunk` 约束，大档可能触发全量交换 |
 | `--dp-draft` | 草稿状态在 8 卡上复制，按真实请求行分配候选生成和块验证。通信补齐行只参加读取，不提交状态。随机数由 rank 0 在图外生成 |
 | `--graphs N` | 给频繁出现的验证形状录制最多 N 个 CUDA Graph。批量精确匹配，跨度向上取整并按真实长度掩码。使用同一流串行重放，不允许重叠 |
 | `CLOUDSLLM_MOE_LAYOUT` | original、tiled、panel 或 prefill，详见 [MoE 实验](moe.md)。后三者在加载时转置存储，解码共享 tiled 路径 |
@@ -97,5 +99,7 @@ torchrun --standalone --nproc-per-node=8 tools/serve.py \
 GPU 持有所有活跃请求使用的页。只有不再被活跃请求引用且由检查点持有的完整页可以换出。恢复请求前先固定整个命中前缀，防止同一前缀内的页互相驱逐。先写回再换入，两步都排在推理流中。同一不可变页只需写回一次，最后一份引用释放时丢弃映射。新请求复用页号时不继承旧映射。
 
 `--host-checkpoints M` 在 GPU 的状态槽之外，额外保留 M 个主机快照，默认 0。每份占 59,120,648 字节，含 69 个 KDA 状态、卷积历史、草稿的 5 层环形缓冲和有效长度。其容量从上述 N GiB 内预扣。达到快照上限时，优先淘汰已有更长后继的旧快照，其次用最近最少使用顺序。即使工作集很大，检查点命中也需要完整 token 比较。
+
+主机换页的同流耗时计入 `host_io_seconds_total`。主机快照的载入与保存单独计入 `host_checkpoint_io_seconds_total`。两项均采集 rank 0 的 CUDA 事件，包含首次分配期间的流等待。GPU 本地复制不计入主机指标。
 
 当 `CLOUDSLLM_RADIX_TOPK=1` 时，可选 `CLOUDSLLM_PUSH_SCORES=1` 为每卡额外分配 512 MiB 的 IPC 空间，仅发送各请求按页取整后需要打分的部分。每行至少保留 2048 个位置供选择，掩码列为负无穷。超过工作区容量自动使用全量交换。`CLOUDSLLM_DSA=softmax` 与 `CLOUDSLLM_DSA=fused` 分别切换两种[紧凑注意力路径](compact-attention.md)。参见[长上下文诊断与硬件估算](diagnostics.md)。

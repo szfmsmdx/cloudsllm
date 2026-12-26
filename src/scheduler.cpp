@@ -113,8 +113,11 @@ public:
                 TORCH_CHECK((cmd.arg>=states_)!=restore);
                 int gpu=restore?cmd.arg:cmd.batch;
                 int host=(restore?cmd.batch:cmd.arg)-states_;
+                if (lead_) timer_.start(1,0,0,0,restore?"checkpoint_load":"checkpoint_save",
+                                        stats_->checkpoint_io_us);
                 checkpoints_.copy(gpu,host,restore);
                 if (lead_) {
+                    timer_.stop();
                     if (restore) ++stats_->checkpoint_loads;
                     else ++stats_->checkpoint_saves;
                 }
@@ -211,6 +214,11 @@ uint64_t age(const Client& c) {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-c.arrival).count();
 }
 
+std::string_view option(const char* name) {
+    const char* s=std::getenv(name);
+    return s?s:"";
+}
+
 class Scheduler {
     Team& team_;
     const Settings& cfg_;
@@ -224,6 +232,8 @@ class Scheduler {
     std::shared_ptr<Client> head_;
     size_t reserved_=0;
     int rounds_=0;
+    schedule::LongPrefill long_prefill_=schedule::long_prefill(option("CLOUDSLLM_LONG_PREFILL"));
+    bool refill_=option("CLOUDSLLM_REFILL")=="1", replenished_=false;
     void activate(std::span<const PagePool::PageId> ids) {
         if (!storage_.enabled() || ids.empty()) return;
         auto transfers=storage_.pin(ids);
@@ -324,7 +334,8 @@ class Scheduler {
         for (auto* row : waiting) {
             info.push_back({int(row->sequence.committed_tokens()),int(row->client->input.prompt.size())});
         }
-        auto plan=schedule::make_plan(info,cfg_.prefill_chunk,cfg_.prefill_batch);
+        auto plan=schedule::make_plan(info,cfg_.prefill_chunk,cfg_.prefill_batch,long_prefill_);
+        if (!plan.final) replenished_=false;
         int count=plan.steps;
         HostStep h;
         for (auto index : plan.rows) {
@@ -415,15 +426,22 @@ public:
                 else if (t.sequence.committed_tokens()+block>wire::max_context) single.push_back(&t);
                 else verify.push_back(&t);
             }
-            // Once a group starts prefill, finish it before admitting the
-            // next group. An endless stream of short prompts cannot starve it.
-            if (pending.empty()) {
+            // By default, finish the current group before admitting another.
+            // Rolling admission can refill vacancies once per body advance,
+            // even if a long prompt is still pending.
+            bool tail=refill_ && std::any_of(pending.begin(),pending.end(),[](const Task* r) {
+                return schedule::Pending{int(r->sequence.committed_tokens()),
+                                         int(r->client->input.prompt.size())}.tail();
+            });
+            if (schedule::can_admit(pending.empty(),refill_,tail,replenished_)) {
+                auto previous=pending.size();
                 while (int(pending.size())<cfg_.prefill_batch && !free_.empty()) {
                     auto before=active_.size();
                     admit();
                     if (active_.size()==before) break;
                     pending.push_back(&active_.back());
                 }
+                if (pending.size()>previous) replenished_=true;
             }
             int n=verify.size()+single.size();
             if (!pending.empty() && rounds_>=schedule::gap(n,cfg_.max_active,cfg_.decode_interval)) {

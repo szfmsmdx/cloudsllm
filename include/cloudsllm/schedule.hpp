@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace cloudsllm::schedule {
@@ -21,9 +22,32 @@ struct Plan {
     bool final;
 };
 
+// A total of 2048 rows at 512 Ki tokens still fits in the 512 MiB
+// score inbox on eight ranks. The larger mode can use full exchange.
+enum class LongPrefill { conservative, medium, large };
+inline LongPrefill long_prefill(std::string_view mode) {
+    if (mode.empty() || mode=="0") return LongPrefill::conservative;
+    if (mode=="2048") return LongPrefill::medium;
+    if (mode=="4096") return LongPrefill::large;
+    throw std::invalid_argument("CLOUDSLLM_LONG_PREFILL expects 0, 2048 or 4096");
+}
+constexpr int row_limit(int end,LongPrefill mode) {
+    if (end<=262144) return 4096;
+    if (mode==LongPrefill::large) return end<=524288?4096:2048;
+    if (mode==LongPrefill::medium && end<=524288) return 2048;
+    return 1024;
+}
+
+// Drain every tail already admitted before allowing another refill. After
+// one refill, either a new tail runs or the oldest body must advance.
+constexpr bool can_admit(bool empty,bool refill,bool any_tail,bool replenished) {
+    return empty || (refill && !any_tail && !replenished);
+}
+
 // Select a rectangular slice of real prompt tokens. Never advance any row
 // over padding, a snapshot boundary or the end of its own prompt.
-inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows) {
+inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
+                      LongPrefill mode=LongPrefill::conservative) {
     if (tasks.empty() || budget<1 || budget>16384 || max_rows<1 || max_rows>48)
         throw std::invalid_argument("Invalid prefill limits");
     for (auto p:tasks) if (p.start<0 || p.length<=p.start || p.length>(1<<20))
@@ -40,7 +64,7 @@ inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows) {
         // Limit temporary score storage for very long contexts and do not
         // mix a very short request with a very long history in one tile.
         if (p.start > 2*base.start+8192 || base.start > 2*p.start+8192) continue;
-        int next_cap=std::min(cap,(p.start+budget>262144)?1024:4096);
+        int next_cap=std::min(cap,row_limit(p.start+budget,mode));
         int next_min=std::min(remaining,p.remaining());
         int share=next_cap/int(out.rows.size()+1);
         if (!out.rows.empty() && share<std::min(next_min,256)) continue;
