@@ -23,7 +23,16 @@ def main():
     parser.add_argument("--decode-interval", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--chunked", action="store_true", help="Use 16-step MMA KDA prefill")
+    parser.add_argument("--prefill-batch", type=int, default=4, help="Upper bound on requests per prefill")
+    parser.add_argument("--dp-draft", action="store_true", help="Distribute draft rows across eight ranks")
+    parser.add_argument("--graphs", type=int, default=0, help="Maximum capture shapes, zero disables")
     args = parser.parse_args()
+    if args.graphs and os.environ.get("CLOUDSLLM_TIMELINE") == "1":
+        parser.error("Per-layer events require eager execution")
+    if args.graphs and os.environ.get("CLOUDSLLM_MOE_PROFILE") == "1":
+        parser.error("Synchronous route diagnostics cannot run in a graph")
+    if not 1 <= args.prefill_batch <= 48 or not 0 <= args.graphs <= 32:
+        raise ValueError("Invalid prefill batch or graph count")
     if not 1 <= args.active <= 48 or not args.active <= args.states <= 240:
         raise ValueError("Invalid active/state capacity")
     if not 1 <= args.prefill_chunk <= 16384 or args.decode_interval < 1:
@@ -37,6 +46,8 @@ def main():
     os.umask(0o077)
     group, rank = rendezvous()
     torch.set_num_threads(4)
+    if os.environ.get("CLOUDSLLM_TENSOR_GATE") == "1":
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
     with torch.inference_mode(), torch.cuda.stream(torch.cuda.Stream()):
         torch.manual_seed(args.seed)
         start = time.monotonic()
@@ -46,13 +57,14 @@ def main():
         net.enable_paged(weights, args.pages, args.states)
         del weights
         draft = None
-        if rank == 0:
+        if rank == 0 or args.dp_draft:
             draft_w = C.Weights(args.draft, args.draft_index, rank)
             draft = C.Draft(draft_w, net.embedding, net.head, args.states)
             del draft_w
         checkpoint(group, rank, start, "service_loaded")
         C.serve(net, draft, group, args.pages, args.states, args.active,
-                args.prefill_chunk, args.decode_interval, args.seed, str(args.socket))
+                args.prefill_chunk, args.decode_interval, args.prefill_batch,
+                args.dp_draft, args.graphs, str(args.socket))
 
 
 if __name__ == "__main__":

@@ -17,3 +17,8 @@ extern "C" int gather_test(Layout m, const uint8_t* kv, const int64_t* ids,
     for (int i=0; i<ranks; ++i) p.kv[i] = kv + size_t(i)*m.rows*kv_dim;
     return gather(m,p,ids,count,0,m.steps*m.batch,selected,stream);
 }
+
+extern "C" int compare_score(Layout m, const bf* q, const bf* w, const bf* index,
+                             float* scores, int tiled, cudaStream_t stream) {
+    return (tiled ? score_tiled : score)(m,q,w,index,scores,stream);
+}

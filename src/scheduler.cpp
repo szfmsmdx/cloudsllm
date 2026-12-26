@@ -1,7 +1,12 @@
 #include "cloudsllm/server.hpp"
 #include "cloudsllm/prefix.hpp"
+#include "cloudsllm/schedule.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/draft.hpp"
+#include "cloudsllm/verify.hpp"
+#include "cloudsllm/timing.hpp"
+#include <numeric>
+#include <cstdlib>
 #include <ATen/ATen.h>
 #include <c10/core/InferenceMode.h>
 #include <iostream>
@@ -46,33 +51,40 @@ struct Result {
     std::array<int,block> output; // accepted candidates followed by corrected token
 };
 
-// Rank zero owns the scheduler, draft and random draws. Each worker executes
-// the same native forward, then commits the lengths chosen by rank zero.
+// Rank zero owns scheduling and random draws. The draft runs on rank zero
+// or follows the DP8 split. Every rank commits identical target lengths.
 class Team {
     Network& net_;
     Draft* draft_;
     Parallel& group_;
     bool lead_;
     at::TensorOptions opts_;
+    Verify verifier_;
+    timing::Meter timer_;
+    Statistics* stats_=nullptr;
 public:
-    Team(Network& net,Draft* draft,Parallel& group)
+    Team(Network& net,Draft* draft,Parallel& group,const Settings& cfg)
         : net_(net),draft_(draft),group_(group),lead_(group.rank()==0),
-          opts_(at::TensorOptions().device(at::kCUDA,group.rank()).dtype(at::kInt)) {
-        TORCH_CHECK(lead_==(draft_!=nullptr));
-    }
+          opts_(at::TensorOptions().device(at::kCUDA,group.rank()).dtype(at::kInt)),
+          verifier_(net,draft,group,cfg.distributed,cfg.graphs),
+          timer_(lead_ && !cfg.graphs && std::getenv("CLOUDSLLM_TIMELINE") &&
+                 std::string_view(std::getenv("CLOUDSLLM_TIMELINE"))=="1") {}
+
+    void monitor(Statistics& stats) { stats_=&stats; }
 
     std::vector<Result> call(Command cmd, const HostStep* h=nullptr) {
         auto head = lead_ ? at::from_blob(&cmd,{5},at::kInt).to(opts_) : at::empty({5},opts_);
         group_.broadcast(head);
+        if (lead_) timer_.poll();
         if (!lead_) std::memcpy(&cmd,head.cpu().const_data_ptr(),sizeof(cmd));
         if (cmd.op==Op::clear) {
             net_.clear(cmd.arg);
-            if (lead_) draft_->clear(cmd.arg);
+            if (draft_) draft_->clear(cmd.arg);
             return {};
         }
         if (cmd.op==Op::clone) {
             net_.copy_state(cmd.batch,cmd.arg);
-            if (lead_) draft_->copy_state(cmd.batch,cmd.arg);
+            if (draft_) draft_->copy_state(cmd.batch,cmd.arg);
             return {};
         }
         const int b=cmd.batch,t=cmd.steps,cols=(cmd.span+63)/64;
@@ -93,35 +105,43 @@ public:
         auto slots=data.narrow(0,0,b),lens=data.narrow(0,b,b);
         auto pages=data.narrow(0,2*b,b*cols).view({b,cols});
         auto ids=data.narrow(0,b*(2+cols),input).to(at::kLong);
-        net_.select(slots,pages,lens);
-        if (lead_) draft_->select(slots);
         auto fp=opts_.dtype(at::kFloat);
-        Tensor tokens,candidates,q;
-        if (verify) {
-            if (lead_) {
-                std::tie(tokens,candidates,q)=draft_->propose(ids,at::rand({b,4},fp));
-                ids=at::cat({ids.view({b,1}),tokens},1);
-            } else ids=at::empty({b,t},opts_.dtype(at::kLong));
-            group_.broadcast(ids);
+        if (lead_) {
+            TORCH_CHECK(stats_);
+            int64_t visible=std::accumulate(h->lengths.begin(),h->lengths.end(),int64_t(0))*t+
+                            int64_t(b)*t*(t+1)/2;
+            timer_.start(b,t,cmd.span,visible,verify?"verify":cmd.op==Op::single?"single":"prefill",
+                         cmd.op==Op::prefill?stats_->prefill_time_us:stats_->decode_time_us);
         }
-        auto [logits,taps]=net_.forward(ids.view({b,t}),cmd.span,verify,true,!verify);
-        Tensor keep,output;
+        Tensor packed;
         if (verify) {
-            if (lead_) {
-                Tensor bonus;
-                std::tie(keep,bonus)=verify_block(logits,tokens,candidates,q,at::rand({b,5},fp));
-                output=at::cat({tokens,bonus.view({b,1})},1);
-            } else keep=at::empty({b},opts_);
-            group_.broadcast(keep);
-            net_.commit(keep);
-        } else if (lead_) {
-            keep=at::full({b},t,opts_);
-            if (cmd.arg) output=sample_target(logits.squeeze(1),at::rand({b},fp)).view({b,1});
+            auto coins=lead_ ? at::rand({b,9},fp) : at::empty({b,9},fp);
+            group_.broadcast(coins);
+            packed=verifier_.run(slots,lens,pages,ids,cmd.span,coins);
+            if (!lead_) return {};
+            timer_.stop();
+            packed=packed.cpu();
+        } else {
+            net_.select(slots,pages,lens);
+            auto [logits,taps]=net_.forward(ids.view({b,t}),cmd.span,false,true,true);
+            auto counts=at::full({b},t,opts_);
+            if (draft_) {
+                draft_->select(slots);
+                draft_->append(taps,counts);
+            }
+            if (!lead_) return {};
+            timing::mark(timing::Stage::draft);
+            if (!cmd.arg) {
+                timer_.stop();
+                return {};
+            }
+            auto next=sample_target(logits.squeeze(1),at::rand({b},fp));
+            packed=at::stack({counts,next.to(at::kInt)},1);
+            timing::mark(timing::Stage::sample);
+            timer_.stop();
+            packed=packed.cpu();
         }
-        if (!lead_) return {};
-        draft_->append(taps,keep);
-        if (!output.defined()) return {};
-        auto packed=at::cat({keep.unsqueeze(1),output.to(at::kInt)},1).cpu();
+        timer_.poll();
         auto ptr=packed.const_data_ptr<int>();
         std::vector<Result> result(b);
         for (int i=0; i<b; ++i) {
@@ -140,6 +160,7 @@ struct Task {
     std::shared_ptr<Client> client;
     int slot, anchor=-1;
     size_t cached=0;
+    bool started=false;
     Sequence sequence;
     Task(std::shared_ptr<Client> c,int s,Sequence seq)
         :client(std::move(c)),slot(s),cached(seq.committed_tokens()),sequence(std::move(seq)) {}
@@ -174,7 +195,8 @@ class Scheduler {
     void remove(Task& t) {
         reserved_-=t.budget();
         free_.push_back(t.slot);
-        --stats_->running;
+        if (t.started) --stats_->running;
+        else --stats_->queued;
         t.client.reset();
     }
     void admit() {
@@ -183,6 +205,7 @@ class Scheduler {
         if (!head_) return;
         if (head_->disconnected()) {
             ++stats_->cancellations;
+            --stats_->queued;
             head_.reset();
             return;
         }
@@ -190,6 +213,7 @@ class Scheduler {
         auto cost=(req.prompt.size()+req.limit+block+63)/64;
         if (cost>size_t(cfg_.pages)) {
             ++stats_->errors;
+            --stats_->queued;
             head_->fail();
             head_.reset();
             return;
@@ -197,15 +221,12 @@ class Scheduler {
         if (reserved_+cost>size_t(cfg_.pages)) return;
         int slot=free_.back();
         free_.pop_back();
-        ++stats_->admitted;
-        stats_->wait_us+=age(*head_);
         auto match=cache_.lookup(req.prompt);
         if (match) team_.call({Op::clone,match->slot,0,0,slot});
         else team_.call({Op::clear,0,0,0,slot});
         auto seq=match ? std::move(match->pages) : pool_.create();
         active_.emplace_back(std::move(head_),slot,std::move(seq));
         reserved_+=cost;
-        ++stats_->running;
     }
     void emit(Task& t, const Result& result) {
         auto& c=*t.client;
@@ -240,29 +261,47 @@ class Scheduler {
             remove(t);
         }
     }
-    void prefill(Task& task) {
-        auto& seq=task.sequence;
-        const auto& tokens=task.client->input.prompt;
-        int length=tokens.size();
-        int start=seq.committed_tokens();
-        int boundary=((length-1)/256)*256;
-        int end=std::min(length,start+cfg_.prefill_chunk);
-        if (start<boundary) end=std::min(end,boundary);
-        int count=end-start;
-        ensure(task,count);
-        HostStep h;
-        h.add(task.slot,seq,count);
-        h.table(seq);
-        h.tokens.assign(tokens.begin()+start,tokens.begin()+end);
-        auto outputs=team_.call({Op::prefill,1,count,h.span,end==length},&h);
-        seq.commit(count);
-        stats_->prefill+=count;
-        if (end==boundary) {
-            cache_.save(std::span<const Word>(tokens).first(end),seq,[&](int snapshot) {
-                team_.call({Op::clone,task.slot,0,0,snapshot});
-            });
+    void prefill(const std::vector<Task*>& waiting) {
+        std::vector<schedule::Pending> info;
+        for (auto* row : waiting) {
+            info.push_back({int(row->sequence.committed_tokens()),int(row->client->input.prompt.size())});
         }
-        if (end==length) emit(task,outputs.at(0));
+        auto plan=schedule::make_plan(info,cfg_.prefill_chunk,cfg_.prefill_batch);
+        int count=plan.steps;
+        HostStep h;
+        for (auto index : plan.rows) {
+            auto& task=*waiting[index];
+            if (!task.started) {
+                ++stats_->admitted;
+                stats_->wait_us+=age(*task.client);
+                --stats_->queued;
+                ++stats_->running;
+                task.started=true;
+            }
+            ensure(task,count);
+            h.add(task.slot,task.sequence,count);
+            auto begin=task.client->input.prompt.begin()+info[index].start;
+            h.tokens.insert(h.tokens.end(),begin,begin+count);
+        }
+        for (auto index : plan.rows) h.table(waiting[index]->sequence);
+        auto outputs=team_.call({Op::prefill,int(plan.rows.size()),count,h.span,plan.final},&h);
+        ++stats_->prefill_passes;
+        stats_->prefill_requests+=plan.rows.size();
+        stats_->prefill+=plan.rows.size()*count;
+        for (size_t i=0;i<plan.rows.size();++i) {
+            auto index=plan.rows[i];
+            auto& task=*waiting[index];
+            auto& seq=task.sequence;
+            seq.commit(count);
+            int end=info[index].start+count;
+            if (end==info[index].boundary()) {
+                auto tokens=std::span<const Word>(task.client->input.prompt);
+                cache_.save(tokens.first(end),seq,[&](int snapshot) {
+                    team_.call({Op::clone,task.slot,0,0,snapshot});
+                });
+            }
+            if (plan.final) emit(task,outputs.at(i));
+        }
     }
     void decode(std::vector<Task*>& rows, bool verify) {
         if (rows.empty()) return;
@@ -291,6 +330,7 @@ public:
     Scheduler(Team& team,const Settings& cfg)
         : team_(team),cfg_(cfg),pool_(cfg.pages),cache_(cfg.max_active,cfg.states-cfg.max_active),
           listener_(cfg.socket,stats_) {
+        team_.monitor(*stats_);
         for (int i=cfg.max_active-1;i>=0;--i) free_.push_back(i);
     }
 
@@ -304,24 +344,30 @@ public:
                 remove(r);
                 return true;
             });
-            Task* pending=nullptr;
-            std::vector<Task*> verify,single;
+            std::vector<Task*> verify,single,pending;
             for (auto& t : active_) {
-                if (t.anchor<0) pending=&t;
+                if (t.anchor<0) pending.push_back(&t);
                 else if (t.sequence.committed_tokens()+block>wire::max_context) single.push_back(&t);
                 else verify.push_back(&t);
             }
-            if (!pending) {
-                auto before=active_.size();
-                admit();
-                if (active_.size()>before) pending=&active_.back();
+            // Once a group starts prefill, finish it before admitting the
+            // next group. An endless stream of short prompts cannot starve it.
+            if (pending.empty()) {
+                while (int(pending.size())<cfg_.prefill_batch && !free_.empty()) {
+                    auto before=active_.size();
+                    admit();
+                    if (active_.size()==before) break;
+                    pending.push_back(&active_.back());
+                }
             }
-            if (pending && (verify.empty() || rounds_>=cfg_.decode_interval)) {
-                prefill(*pending);
+            int n=verify.size()+single.size();
+            if (!pending.empty() && rounds_>=schedule::gap(n,cfg_.max_active,cfg_.decode_interval)) {
+                prefill(pending);
                 rounds_=0;
-            } else {
+            } else if (n) {
                 decode(verify,true);
                 decode(single,false);
+                ++stats_->decode_passes;
                 rounds_=std::min(rounds_+1,cfg_.decode_interval);
             }
         }
@@ -333,8 +379,8 @@ void serve(Network& net, Draft* draft, Parallel& group, const Settings& cfg) {
     c10::InferenceMode guard;
     TORCH_CHECK(cfg.max_active>=1 && cfg.max_active<=48 && cfg.states>=cfg.max_active &&
                 cfg.states<=240 && cfg.prefill_chunk>0 && cfg.prefill_chunk<=16384 &&
-                cfg.decode_interval>0 && cfg.pages>=1);
-    Team team(net,draft,group);
+                cfg.decode_interval>0 && cfg.prefill_batch>=1 && cfg.prefill_batch<=48 && cfg.pages>=1);
+    Team team(net,draft,group,cfg);
     if (group.rank()==0) Scheduler(team,cfg).loop();
     else for (;;) team.call({});
 }

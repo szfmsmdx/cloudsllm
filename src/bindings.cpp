@@ -1,5 +1,7 @@
 #include "cloudsllm/server.hpp"
 #include "cloudsllm/draft.hpp"
+#include "cloudsllm/distributed_draft.hpp"
+#include "cloudsllm/verify.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/weights.hpp"
 #include <torch/csrc/utils/pybind.h>
@@ -27,6 +29,15 @@ PYBIND11_MODULE(_cloudsllm, m) {
         .def("reset",&Draft::reset,Unlock())
         .def("append",&Draft::append,Unlock())
         .def("propose",&Draft::propose,Unlock());
+    py::class_<DistributedDraft>(m,"DistributedDraft")
+        .def(py::init<Draft&,const Parallel&>(),py::keep_alive<1,2>(),py::keep_alive<1,3>())
+        .def("propose",&DistributedDraft::propose,Unlock())
+        .def("verify",&DistributedDraft::verify,Unlock())
+        .def("append",&DistributedDraft::append,Unlock());
+    py::class_<Verify>(m,"Verify")
+        .def(py::init<Network&,Draft*,Parallel&,bool,int>(),py::keep_alive<1,2>(),
+             py::keep_alive<1,3>(),py::keep_alive<1,4>())
+        .def("run",&Verify::run,Unlock());
     m.def("sample_target",&sample_target,Unlock());
     m.def("verify_block",&verify_block,Unlock());
     py::class_<Network>(m,"Network")
@@ -45,8 +56,8 @@ PYBIND11_MODULE(_cloudsllm, m) {
         .def_property_readonly("embedding",&Network::embed)
         .def_property_readonly("head",&Network::head);
     m.def("serve",[](Network& network, Draft* draft, Parallel& group,
-                     int pages, int states, int active, int chunk, int interval,
-                     int seed, const std::string& socket) {
-        serve(network,draft,group,{pages,states,active,chunk,interval,seed,socket});
+                     int pages, int states, int active, int chunk, int interval, int prefill_batch,
+                     bool distributed, int graphs, const std::string& socket) {
+        serve(network,draft,group,{pages,states,active,chunk,interval,prefill_batch,distributed,graphs,socket});
     },Unlock());
 }

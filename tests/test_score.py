@@ -87,17 +87,33 @@ class ScoreTest(unittest.TestCase):
         self.assertIsNone(status["success_rate_including_cancellations"])
         phase = self.root / "phase.log"
         sent = "Phase profiling (profiling) sending complete | sent=6, completed=3, in_flight=3\n"
-        done = "Phase profiling (profiling) complete | completed=4, cancelled=2, errors=0"
+        done = "Phase profiling (profiling) complete | completed=4, cancelled=2, errors=1"
         phase.write_text(sent + done)
         status = self.report("--phase-log", phase)["requests"]
         self.assertEqual(status["sent"], 6)
         self.assertEqual(status["cancelled"], 2)
         self.assertEqual(status["success_rate_including_cancellations"], 0.5)
+        for value in ("0", "80", "1,000"):
+            phase.write_text(sent + done.replace("errors=1", "errors=" + value))
+            self.assert_rejected("--phase-log", phase)
         phase.write_text(sent + done.replace("completed=4", "completed=3"))
         self.assert_rejected("--phase-log", phase)
         phase.write_text(sent.replace("sent=6", "sent=7") + done)
         self.assert_rejected("--phase-log", phase)
         phase.write_text(done)
+        self.assert_rejected("--phase-log", phase)
+
+    def test_postprocessing_errors_do_not_increment_credit_errors(self):
+        phase = self.root / "phase.log"
+        self.rows[-1]["error"] = {"type": "InvalidInferenceResultError", "message": "private"}
+        phase.write_text("Phase profiling (profiling) sending complete | sent=4, completed=4\n"
+                         "Phase profiling (profiling) complete | completed=4, cancelled=0, errors=0")
+        status = self.report("--phase-log", phase)["requests"]
+        self.assertEqual(status["invalid_inference_results"], 1)
+        self.assertEqual(status["credit_errors"], 0)
+        self.assertEqual(status["failed"], 1)
+        self.assertEqual(status["success_rate_including_cancellations"], .75)
+        self.rows[-1]["error"]["type"] = "TimeoutError"
         self.assert_rejected("--phase-log", phase)
 
     def assert_rejected(self, *args):

@@ -13,7 +13,8 @@ class Parallel;
 struct Statistics {
     std::atomic<uint64_t> arrivals{}, queued{}, running{}, completed{}, errors{}, cancellations{},
         prompts{}, cached{}, generated{}, prefill{}, verify{}, wait_us{}, admitted{}, ttft_us{},
-        first_tokens{}, rejected{}, evictions{};
+        first_tokens{}, rejected{}, evictions{}, prefill_passes{}, prefill_requests{}, decode_passes{},
+        decode_time_us{}, prefill_time_us{}, protocol_errors{}, metrics_errors{};
     std::array<std::atomic<uint64_t>,5> kept{};
     std::string prometheus() const;
 };
@@ -55,7 +56,9 @@ struct Settings {
     int max_active;
     int prefill_chunk;
     int decode_interval;
-    int seed;
+    int prefill_batch;
+    bool distributed;
+    int graphs;
     std::string socket;
 };
 

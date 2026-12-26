@@ -3,6 +3,7 @@
 #include "cloudsllm/weights.hpp"
 
 #include <ATen/ATen.h>
+#include "cloudsllm/timing.hpp"
 #include <ATen/Parallel.h>
 #include <c10/cuda/CUDAStream.h>
 
@@ -65,11 +66,11 @@ at::Tensor source(const Weights& w, const std::string& name, int rows, int cols)
 
 // Diagnostic replay only. This copy synchronizes the stream, so keep it
 // entirely off the normal path. Emit aggregate counts, never raw routing IDs.
-void profile_routes(int layer, const at::Tensor& global_ids) {
+void profile_routes(int layer, const at::Tensor& global_ids,int step) {
     auto host = global_ids.cpu().contiguous();
     const auto* ids = host.const_data_ptr<int64_t>();
-    for (int64_t t = 0; t < host.size(0); t += tile) {
-        const int n = static_cast<int>(std::min<int64_t>(tile, host.size(0) - t));
+    for (int64_t t = 0; t < host.size(0); t += step) {
+        const int n = static_cast<int>(std::min<int64_t>(step, host.size(0) - t));
         std::array<int, moe::experts> counts{};
         for (int64_t i = t * moe::topk; i < (t + n) * moe::topk; ++i) ++counts[ids[i]];
         for (int ep = 0; ep < 2; ++ep) {
@@ -98,9 +99,18 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
                 "Kimi routed experts require rank 0..7 and zero-based layer 1..92");
     const auto* profile = std::getenv("CLOUDSLLM_MOE_PROFILE");
     if (w.rank() == 0 && profile && std::strcmp(profile, "1") == 0) profile_layer_ = layer;
+    if (auto* mode=std::getenv("CLOUDSLLM_MOE_LAYOUT")) {
+        if (std::strcmp(mode,"tiled")==0) layout_=Layout::tiled;
+        else if (std::strcmp(mode,"panel")==0) layout_=Layout::panel;
+        else if (std::strcmp(mode,"prefill")==0) layout_=Layout::prefill;
+        else TORCH_CHECK(std::strcmp(mode,"original")==0,"Unknown MoE layout");
+    }
     const int tp = w.rank() % 4;
     const std::string base = "model.layers." + std::to_string(layer) + ".block_sparse_moe.";
-    gate_ = w.get(base + "gate.weight").to(at::kFloat);
+    gate_ = w.get(base + "gate.weight");
+    TORCH_CHECK(gate_.scalar_type()==at::kBFloat16);
+    auto* tensor_gate=std::getenv("CLOUDSLLM_TENSOR_GATE");
+    if (!tensor_gate || std::strcmp(tensor_gate,"1")) gate_=gate_.to(at::kFloat);
     bias_ = w.get(base + "gate.e_score_correction_bias");
     TORCH_CHECK(gate_.dim() == 2 && gate_.size(0) == moe::experts && gate_.size(1) == width &&
                 bias_.dim() == 1 && bias_.size(0) == moe::experts && bias_.scalar_type() == at::kFloat,
@@ -145,6 +155,14 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
         check(cudaEventRecord(transfers[slot].done, stream.stream()));
     }
     for (auto& transfer : transfers) check(cudaEventSynchronize(transfer.done));
+    if (layout_!=Layout::original) {
+        auto weights=at::empty_like(packed_), factors=at::empty_like(scales_);
+        check(moe::prepare_tp4(packed_.const_data_ptr<uint8_t>(),scales_.const_data_ptr<uint8_t>(),
+                              weights.data_ptr<uint8_t>(),factors.data_ptr<uint8_t>(),local,
+                              stream.stream()));
+        packed_=std::move(weights);
+        scales_=std::move(factors);
+    }
 }
 
 at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) const {
@@ -156,24 +174,34 @@ at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) 
     const auto stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(stream.device_index() == gate_.get_device(), "Wrong device for routed experts");
     const auto tokens = normed.size(0);
-    const auto capacity = std::min<int64_t>(tile, tokens);
+    const int step = layout_==Layout::prefill ? moe::PrefillRoutingPlan::capacity : tile;
+    const auto capacity = std::min<int64_t>(step, tokens);
+    timing::mark(timing::Stage::projection);
     at::NoTF32Guard exact_router;
-    auto scores = at::mm(normed.to(at::kFloat), gate_.t()).sigmoid_();
+    // Both inputs originate in BF16. Preserve FP32 output and accumulation
+    // without expanding the operands to FP32 on the tensor-core path.
+    auto scores = (gate_.scalar_type()==at::kBFloat16 ?
+                   at::mm(normed,gate_.t(),at::kFloat) :
+                   at::mm(normed.to(at::kFloat),gate_.t())).sigmoid_();
+    timing::mark(timing::Stage::router);
     // Bias affects the top-k selection only. Normalize over all 16 global IDs
     // before suppressing experts that belong to the other EP group.
     auto ids = std::get<1>((scores + bias_).topk(moe::topk, -1, true, true));
-    if (profile_layer_) profile_routes(profile_layer_, ids);
+    if (profile_layer_) profile_routes(profile_layer_, ids,step);
     auto mixing = scores.gather(1, ids);
     mixing.div_(mixing.sum(1, true));
     ids = at::where((ids >= first_) & (ids < first_ + local), ids - first_, -1).to(at::kInt);
+    timing::mark(timing::Stage::router);
 
     auto x = latent.contiguous();
-    auto plan = at::empty({static_cast<int64_t>(sizeof(moe::WideRoutingPlan))}, packed_.options());
+    size_t bytes=layout_==Layout::prefill ? sizeof(moe::PrefillRoutingPlan) : sizeof(moe::WideRoutingPlan);
+    static_assert(sizeof(moe::PrefillRoutingPlan)>=sizeof(moe::WideRoutingPlan));
+    auto plan = at::empty({static_cast<int64_t>(bytes)}, packed_.options());
     auto activated = at::empty({capacity, moe::topk, inner}, x.options());
-    auto projected = at::empty({capacity, moe::topk, moe::hidden}, gate_.options());
-    auto out = at::empty({tokens, moe::hidden}, gate_.options());
-    for (int64_t t = 0; t < tokens; t += tile) {
-        const int n = static_cast<int>(std::min<int64_t>(tile, tokens - t));
+    auto projected = at::empty({capacity, moe::topk, moe::hidden}, bias_.options());
+    auto out = at::empty({tokens, moe::hidden}, bias_.options());
+    for (int64_t t = 0; t < tokens; t += step) {
+        const int n = static_cast<int>(std::min<int64_t>(step, tokens - t));
         moe::Arguments args{
             packed_.const_data_ptr<std::uint8_t>(), scales_.const_data_ptr<std::uint8_t>(),
             reinterpret_cast<const __nv_bfloat16*>(x.const_data_ptr<at::BFloat16>()) + t * moe::hidden,
@@ -181,8 +209,14 @@ at::Tensor Experts::forward(const at::Tensor& normed, const at::Tensor& latent) 
             nullptr, reinterpret_cast<__nv_bfloat16*>(activated.data_ptr<at::BFloat16>()),
             projected.data_ptr<float>(), out.data_ptr<float>() + t * moe::hidden,
         };
-        check(moe::run_wide_tp4(args, n, reinterpret_cast<moe::WideRoutingPlan*>(plan.data_ptr()),
-                                stream.stream()));
+        if (layout_==Layout::prefill && n>=512) {
+            check(moe::run_prefill_tp4(args,n,static_cast<moe::PrefillRoutingPlan*>(plan.data_ptr()),
+                                       stream.stream()));
+        } else {
+            auto run=layout_==Layout::original ? moe::run_wide_tp4 :
+                     layout_==Layout::panel && n>=512 ? moe::run_panel_tp4 : moe::run_tiled_tp4;
+            check(run(args,n,static_cast<moe::WideRoutingPlan*>(plan.data_ptr()),stream.stream()));
+        }
     }
     return out;
 }

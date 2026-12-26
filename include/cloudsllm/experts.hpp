@@ -15,6 +15,8 @@ struct Experts {
     at::Tensor forward(const at::Tensor& normed, const at::Tensor& latent) const;
 
 private:
+    enum class Layout { original, tiled, panel, prefill };
+    Layout layout_=Layout::original;
     int first_;
     int profile_layer_ = 0;
     at::Tensor gate_, bias_, packed_, scales_;

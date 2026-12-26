@@ -1,4 +1,6 @@
 #include "cloudsllm/network.hpp"
+#include "cloudsllm/reduce.hpp"
+#include <cstdlib>
 #include "cloudsllm/paged.hpp"
 #include "cloudsllm/experts.hpp"
 #include "cloudsllm/kda.cuh"
@@ -7,6 +9,7 @@
 #include "cloudsllm/weights.hpp"
 
 #include <ATen/ATen.h>
+#include "cloudsllm/timing.hpp"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <nccl.h>
@@ -61,6 +64,7 @@ std::string unique_id() {
 }
 struct Parallel::Impl {
     ncclComm_t comm = nullptr;
+    std::unique_ptr<PeerReduce> peer;
     int rank;
 };
 Parallel::Parallel(const std::string& id, int rank) : impl_(std::make_unique<Impl>()) {
@@ -69,11 +73,20 @@ Parallel::Parallel(const std::string& id, int rank) : impl_(std::make_unique<Imp
     std::memcpy(key.internal, id.data(), id.size());
     impl_->rank = rank;
     check(ncclCommInitRank(&impl_->comm, tp, key, rank));
+    if (auto* size=std::getenv("CLOUDSLLM_PEER_MIB")) {
+        int mib=std::stoi(size);
+        TORCH_CHECK(mib>=0 && mib<=1024);
+        if (mib) {
+            impl_->peer=PeerReduce::create(*this,size_t(mib)<<20);
+            if (!rank) std::cerr<<"Peer reduce enabled="<<bool(impl_->peer)<<" cap_mib="<<mib<<"\n";
+        }
+    }
 }
 Parallel::~Parallel() { if (impl_->comm) ncclCommDestroy(impl_->comm); }
 int Parallel::rank() const { return impl_->rank; }
 void Parallel::reduce(Tensor& x) const {
     check_data(rank(), x);
+    if (impl_->peer && impl_->peer->run(x)) return;
     check(ncclAllReduce(x.const_data_ptr(), x.mutable_data_ptr(), x.numel(),
                         nccl_type(x.scalar_type()), ncclSum, impl_->comm, stream()));
 }
@@ -144,6 +157,7 @@ struct FeedForward {
         }
     }
     Tensor run(const Tensor& x, const Parallel& group) const {
+        timing::mark(timing::Stage::residual);
         auto gu = project(x,gate_up);
         auto act = at::empty({x.size(0),down.size(1)},x.options());
         C10_CUDA_CHECK(ops::situ(ptr(gu),ptr(act),act.size(0),act.size(1),stream()));
@@ -153,10 +167,12 @@ struct FeedForward {
             return shared;
         }
         auto out = routed->forward(x,project(x,reduce_in));
+        timing::mark(timing::Stage::experts);
         // One collective. FP32 routed sums and partial shared outputs have
         // different row widths, so use a flat buffer rather than row padding.
         auto flat = at::cat({out.flatten(),shared.flatten().to(at::kFloat)});
         group.reduce(flat);
+        timing::mark(timing::Stage::reduce);
         auto reduced = flat.narrow(0,0,out.numel()).view_as(out);
         auto common = flat.narrow(0,out.numel(),shared.numel()).view_as(shared);
         return project(rms(reduced,norm),expand).add_(common.to(at::kBFloat16));
@@ -405,22 +421,27 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
     Tensor positions;
     if (!m.pool) positions = m.lengths.unsqueeze(1) + at::arange(t,ids.options());
     auto partial = m.embedding.index_select(0,ids.flatten());
+    timing::mark(timing::Stage::inputs);
     std::vector<Tensor> blocks, taps;
     for (size_t i=0; i<m.layers.size(); ++i) {
         auto& l = m.layers[i];
         Tensor tap;
         auto normed = l.attention.run(blocks,partial,features && tapped(i) ? &tap : nullptr);
         if (tap.defined()) taps.push_back(tap);
+        timing::mark(timing::Stage::residual);
         auto attention = l.recurrent ? l.recurrent->run(normed,b,t,verify,m.slots,m.chunked)
             : m.pool ? l.sparse->paged(normed,*m.pool,m.pages,m.lengths,span)
                      : l.sparse->run(normed,positions,span);
+        timing::mark(l.recurrent?timing::Stage::kda:timing::Stage::attention);
         m.group->reduce(attention);
+        timing::mark(timing::Stage::reduce);
         if (i % 12 == 0) {
             blocks.push_back(partial);
             partial = attention;
         } else partial = partial + attention;
         auto feed = l.ffn.run(l.post.run(blocks,partial),*m.group);
         partial.add_(feed);
+        timing::mark(timing::Stage::projection);
     }
     if (last_only && t > 1) {
         auto select = [b,t](Tensor& x) { x = x.view({b,t,width}).select(1,t-1).contiguous(); };
@@ -435,6 +456,7 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
     if (verify) m.pending = t;
     else m.lengths.add_(t);
     auto aux = features ? at::stack(taps,1).view({b,t,6,width}) : at::empty({0},hidden.options());
+    timing::mark(timing::Stage::head);
     return {logits,aux};
 }
 void Network::commit(Tensor keep) {

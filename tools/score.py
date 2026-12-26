@@ -18,7 +18,7 @@ GPUS = 8
 PROMPT_BOUNDS = (2000, 20000, 50000, 80000, 130000)
 PHASE_SENT = re.compile(r"Phase profiling \(profiling\) sending complete \| sent=([\d,]+), ")
 PHASE_END = re.compile(
-    r"Phase profiling \(profiling\) complete \| completed=([\d,]+), cancelled=([\d,]+), errors=\d+"
+    r"Phase profiling \(profiling\) complete \| completed=([\d,]+), cancelled=([\d,]+), errors=([\d,]+)"
 )
 
 
@@ -47,7 +47,7 @@ def metric(metrics, name, unit, field="value"):
     return value
 
 
-def phase_counts(path, completed, exported):
+def phase_counts(path, completed, exported, credit_errors):
     if path is None:
         return None, None
     sent_counts, end_counts = [], []
@@ -60,8 +60,12 @@ def phase_counts(path, completed, exported):
     if len(sent_counts) != 1 or len(end_counts) != 1:
         raise ValueError("Expected one profiling send and one completion summary in the phase log")
     sent = sent_counts[0]
-    logged, cancelled = end_counts[0]
-    if logged != completed or cancelled < exported or sent != completed + cancelled:
+    logged, cancelled, errors = end_counts[0]
+    # AgentX 1.0.14 CreditCounter.increment_returned counts errors within
+    # completed credits. The inference result parser can invalidate a record
+    # afterwards, without retroactively changing the worker's credit return.
+    if (logged != completed or errors != credit_errors or cancelled < exported
+            or sent != completed + cancelled):
         raise ValueError("Phase log does not match exported request counts")
     return sent, cancelled
 
@@ -76,7 +80,7 @@ def score(directory, phase_log=None):
     ids = set()
     ttft, tpot = [], []
     cold = [[] for _ in PROMPT_BOUNDS]
-    prompt = cached = output = failed = exported_cancelled = 0
+    prompt = cached = output = failed = invalid_results = exported_cancelled = 0
     with (directory / "profile_export.jsonl").open(encoding="utf-8") as stream:
         for line in stream:
             if not line.strip():
@@ -90,8 +94,12 @@ def score(directory, phase_log=None):
             if meta.get("was_cancelled"):
                 exported_cancelled += 1
                 continue
-            if row.get("error"):
+            if row.get("error") is not None:
                 failed += 1
+                # In AgentX 1.0.14 this class is created by
+                # InferenceResultParser, after transport completion.
+                if isinstance(row["error"], dict) and row["error"].get("type") == "InvalidInferenceResultError":
+                    invalid_results += 1
                 continue
 
             request_id = meta["x_request_id"]
@@ -131,7 +139,8 @@ def score(directory, phase_log=None):
         if metric(summary, name, unit, "avg") != observed:
             raise ValueError(f"Record export disagrees with summary for {name}")
 
-    sent, cancelled = phase_counts(phase_log, completed, exported_cancelled)
+    credit_errors = failed - invalid_results
+    sent, cancelled = phase_counts(phase_log, completed, exported_cancelled, credit_errors)
     upper = (*PROMPT_BOUNDS[1:], "inf")
     return {
         "gpus": GPUS,
@@ -140,6 +149,8 @@ def score(directory, phase_log=None):
             "sent": sent,
             "success": success,
             "failed": failed,
+            "credit_errors": credit_errors if phase_log is not None else None,
+            "invalid_inference_results": invalid_results,
             "completed": completed,
             "completed_success_rate": success / completed,
             "cancelled_in_export": exported_cancelled,

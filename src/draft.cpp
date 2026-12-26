@@ -1,4 +1,7 @@
 #include "cloudsllm/draft.hpp"
+#include "cloudsllm/nucleus.hpp"
+#include <cstdlib>
+#include <cstring>
 #include "cloudsllm/weights.hpp"
 
 #include <ATen/ATen.h>
@@ -288,6 +291,9 @@ namespace {
 // the boundary stay in the nucleus. Sorting is the eager correctness path.
 Tensor target_distribution(const Tensor& logits) {
     TORCH_CHECK(logits.is_floating_point() && logits.size(-1) > 0, "Invalid target logits");
+    static const bool radix=std::getenv("CLOUDSLLM_RADIX_TOPP") &&
+                            std::strcmp(std::getenv("CLOUDSLLM_RADIX_TOPP"),"1")==0;
+    if (radix && logits.is_cuda()) return nucleus::distribution(logits);
     auto probs = logits.to(at::kFloat).softmax(-1);
     auto sorted = std::get<0>(probs.sort(-1, true));
     auto index = (sorted.cumsum(-1) < 0.95).sum(-1, true).clamp_max_(logits.size(-1) - 1);

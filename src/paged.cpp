@@ -1,9 +1,12 @@
 #include "cloudsllm/paged.hpp"
 #include "cloudsllm/dcp.cuh"
+#include "cloudsllm/select.cuh"
+#include <cstdlib>
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/weights.hpp"
 
 #include <ATen/ATen.h>
+#include "cloudsllm/timing.hpp"
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAStream.h>
 #include <array>
@@ -26,6 +29,10 @@ struct PagedPool::Impl {
     uint8_t* local = nullptr;
     std::array<uint8_t*,ranks> peers{};
     Tensor indices;
+    bool tiled = std::getenv("CLOUDSLLM_TILED_INDEX") &&
+                 std::strcmp(std::getenv("CLOUDSLLM_TILED_INDEX"),"1")==0;
+    bool radix = std::getenv("CLOUDSLLM_RADIX_TOPK") &&
+                 std::strcmp(std::getenv("CLOUDSLLM_RADIX_TOPK"),"1")==0;
     ~Impl() {
         for (auto* ptr : peers) if (ptr && ptr != local) cudaIpcCloseMemHandle(ptr);
         if (local) cudaFree(local);
@@ -91,22 +98,46 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
     const size_t offset = size_t(number_)*p.rows*kv_dim;
     C10_CUDA_CHECK(dcp::store(m,raw(kv),raw(k),p.local+offset,index,current()));
 
-    // Exchange only one scalar per query/key, then perform one global top-k
-    // per query. Every rank owns a contiguous slice of queries and all heads.
-    auto scores = at::empty({ranks,n,m.local_span},x.options().dtype(at::kFloat));
-    auto q = at::mm(qa,wq_.t());
-    auto weights = at::mm(x,mix_.t());
-    C10_CUDA_CHECK(dcp::score(m,raw(q),raw(weights),index,scores.data_ptr<float>(),current()));
-    auto global = p.group->exchange(scores).transpose(0,1).contiguous().view({n,-1});
-    scores = Tensor();
     int count = std::min(top_k,m.local_span*ranks);
-    auto [best,ids] = global.topk(count,-1,true,false);
-    auto invalid = best.isneginf();
-    ids.masked_fill_(invalid,-1);
-    global = Tensor();
+    int first = rank*n;
+    Tensor ids;
+    if (span<=top_k) {
+        // Every causal key fits. Skip query scores but synchronize after
+        // stores, before reading the other ranks' KV over IPC.
+        ids=at::empty({n,count},pages.options().dtype(at::kLong));
+        C10_CUDA_CHECK(dcp::enumerate(m,first,n,count,ids.data_ptr<int64_t>(),current()));
+        auto barrier=at::ones({1},pages.options());
+        timing::mark(timing::Stage::index);
+        p.group->reduce(barrier);
+        timing::mark(timing::Stage::exchange);
+    } else {
+        auto scores=at::empty({ranks,n,m.local_span},x.options().dtype(at::kFloat));
+        auto q=at::mm(qa,wq_.t());
+        auto weights=at::mm(x,mix_.t());
+        auto scorer=p.tiled?dcp::score_tiled:dcp::score;
+        C10_CUDA_CHECK(scorer(m,raw(q),raw(weights),index,scores.data_ptr<float>(),current()));
+        timing::mark(timing::Stage::index);
+        auto global=p.group->exchange(scores);
+        scores=Tensor();
+        timing::mark(timing::Stage::exchange);
+        if (p.radix) {
+            auto bytes=cloudsllm_select_workspace(n,m.local_span);
+            TORCH_CHECK(bytes>0);
+            auto work=at::empty({int64_t(bytes)},pages.options().dtype(at::kByte));
+            ids=at::empty({n,count},pages.options().dtype(at::kLong));
+            C10_CUDA_CHECK(cloudsllm_select(global.const_data_ptr<float>(),n,m.local_span,
+                           ids.data_ptr<int64_t>(),work.data_ptr(),bytes,current()));
+        } else {
+            auto transposed=global.transpose(0,1).contiguous().view({n,-1});
+            global=Tensor();
+            auto [best,positions]=transposed.topk(count,-1,true,false);
+            ids=positions.masked_fill_(best.isneginf(),-1);
+        }
+    }
+    auto invalid=ids<0;
+    timing::mark(timing::Stage::topk);
     // Multiply q_nope by Wk before reading compact keys. The 64 unrotated
     // channels stay in the dot product; softmax still uses sqrt(192).
-    int first = rank*n;
     Tensor query_input;
     if (first+n <= rows) query_input = qa.narrow(0,first,n);
     else {
@@ -130,8 +161,13 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
         auto probs = at::softmax(attn,-1).masked_fill_(mask,0).to(at::kBFloat16);
         context.narrow(0,start,tile).copy_(at::bmm(probs,selected.narrow(2,0,512)));
     }
-    auto result = at::bmm(context.transpose(0,1),values_).transpose(0,1).contiguous();
-    return p.group->gather(result).view({n*ranks,96,128}).narrow(0,0,rows)
-        .narrow(1,rank*12,12).contiguous().view({rows,12*128});
+    // Each rank consumes only 12 of the 96 heads. Route disjoint slices
+    // instead of gathering and discarding seven eighths of the output.
+    auto result=at::bmm(context.transpose(0,1),values_).view({ranks,12,n,128})
+                    .transpose(1,2).contiguous();
+    timing::mark(timing::Stage::attention);
+    auto output=p.group->exchange(result).view({n*ranks,12*128}).narrow(0,0,rows);
+    timing::mark(timing::Stage::gather);
+    return output;
 }
 } // namespace cloudsllm

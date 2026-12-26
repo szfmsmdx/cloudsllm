@@ -36,12 +36,44 @@ outside this benchmark endpoint.
 The response is SSE. Each token frame emits the available UTF-8 text immediately,
 buffering only incomplete characters and XTML control sequences. Reasoning uses
 `delta.reasoning_content`. Answer text uses `delta.content`. The terminal usage
-includes `prompt_tokens_details.cached_tokens`, even when zero. Invalid or
-incomplete generations never receive a successful terminal event.
+includes `prompt_tokens_details.cached_tokens`, even when zero. Incomplete
+or malformed worker frames abort the stream. A valid generation containing
+only control IDs ends with an empty finish delta, its real usage and `[DONE]`.
+It emits no assistant content and counts as a failed response.
 
 `GET /v1/models` lists the configured model. `GET /metrics` reads the engine's
-Prometheus snapshot and adds gateway counters. It returns 503 when the worker
-cannot supply metrics.
+Prometheus snapshot and adds gateway counters. If the worker cannot supply
+metrics, HTTP 503 carries only the gateway counters.
+
+## Request accounting
+
+The counters below share the `cloudsllm:gateway_` prefix and cover the lifetime
+of one gateway process. Only requests entering the chat POST handler count.
+Requests rejected before dispatch or lost in transit require client evidence.
+At each gateway snapshot the following identity holds.
+
+```text
+sent_total = active + completed_total + failed_total + cancelled_total
+```
+
+- `active` includes body upload, tokenization, backend work and HTTP streaming.
+  `failed_by_stage_total` and `cancelled_by_stage_total` each sum to their
+  corresponding total. Each terminal error has one `stage` label from
+  `read`, `encode`, `backend`, `decode` or `write`. Client disconnects and
+  cancelled handlers count as cancellations. Worker resets and deadlines
+  count as failures.
+- `backend_completed_total` counts validated CLM1 terminal frames. A stream of
+  only structural IDs reaches this point and then counts as a decode failure.
+- `visible_ttft_seconds_sum` and `visible_ttft_seconds_count` measure time
+  from handler entry through the first successful HTTP write containing text
+  in either channel. They include streams that later fail or get cancelled.
+- `completed_total` requires text followed by successful usage, `[DONE]` and EOF writes.
+  Only those streams contribute to `prompt_tokens_total`, `cached_tokens_total`
+  and `completion_tokens_total`. The latter includes generated structural IDs.
+
+HTTP writes cannot confirm receipt by the client. Use the AgentX profiling
+phase logs and request exports for the acceptance rate, TTFT and throughput.
+The engine and gateway snapshots are sampled separately.
 
 ## CLM1 binary contract
 

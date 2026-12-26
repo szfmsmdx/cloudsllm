@@ -51,6 +51,8 @@ std::string Statistics::prometheus() const {
         s<<"cloudsllm:"<<name<<" "<<value<<"\n";
     };
     metric("requests_total",arrivals.load());
+    metric("protocol_failures_total",protocol_errors.load());
+    metric("metrics_failures_total",metrics_errors.load());
     metric("num_queue_reqs",queued.load());
     metric("num_running_reqs",running.load());
     metric("completed_total",completed.load());
@@ -67,6 +69,11 @@ std::string Statistics::prometheus() const {
     metric("ttft_seconds_sum",ttft_us.load()/1e6);
     metric("ttft_seconds_count",first_tokens.load());
     metric("evictions_total",evictions.load());
+    metric("prefill_passes_total",prefill_passes.load());
+    metric("prefill_rows_total",prefill_requests.load());
+    metric("decode_passes_total",decode_passes.load());
+    metric("decode_seconds_total",decode_time_us.load()/1e6);
+    metric("prefill_seconds_total",prefill_time_us.load()/1e6);
     for (int i=0;i<5;++i)
         s<<"cloudsllm:verified_blocks_total{materialized=\""<<i+1<<"\"} "<<kept[i].load()<<"\n";
     return s.str();
@@ -127,11 +134,13 @@ struct Listener::Impl {
             timeval in{10,0}, out{0,250000};
             setsockopt(c.fd,SOL_SOCKET,SO_RCVTIMEO,&in,sizeof(in));
             setsockopt(c.fd,SOL_SOCKET,SO_SNDTIMEO,&out,sizeof(out));
+            bool metrics=false;
             try {
                 auto read=[&](void* p,size_t n){receive(c.fd,p,n);};
                 std::array<char,4> tag{};
                 read(tag.data(),4);
                 if (std::string_view(tag.data(),4)=="MET1") {
+                    metrics=true;
                     std::string text=stats->prometheus();
                     wire::Word frame[]={4,static_cast<wire::Word>(text.size())};
                     transmit(c.fd,frame,sizeof(frame));
@@ -148,7 +157,8 @@ struct Listener::Impl {
                 ++stats->queued;
                 ready.notify_one();
             } catch (const std::exception&) {
-                ++stats->errors;
+                if (metrics) ++stats->metrics_errors;
+                else ++stats->protocol_errors;
                 if (c.fd>=0) failure(c.fd);
             }
         }
@@ -165,7 +175,7 @@ std::shared_ptr<Client> Listener::take(bool block) {
     if (m.queue.empty()) return {};
     auto client=std::move(m.queue.front());
     m.queue.pop_front();
-    --m.stats->queued;
+    // The scheduler decrements queued when actual processing starts.
     return client;
 }
 } // namespace cloudsllm

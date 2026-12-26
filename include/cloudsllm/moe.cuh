@@ -50,6 +50,7 @@ cudaError_t run_grouped_tp4(Arguments args, int tokens, RoutingPlan* plan,
 // Only valid for EP2 x TP4. This variant builds its own ordering on device.
 inline constexpr int max_wide_tokens = 2048;
 struct WideRoutingPlan {
+    static constexpr int capacity = max_wide_tokens;
     int size;
     int counts[experts / 2];
     int routes[experts / 2][max_wide_tokens];
@@ -59,7 +60,7 @@ cudaError_t run_wide_tp4(Arguments args, int tokens, WideRoutingPlan* plan,
                          cudaStream_t stream = nullptr);
 
 // Reorder one or more TP4 experts once, with separate input/output buffers.
-// Sizes are unchanged. Only run_tiled_tp4 consumes this layout.
+// Sizes are unchanged. All three variants below consume this layout.
 cudaError_t prepare_tp4(const std::uint8_t* packed, const std::uint8_t* scales,
                         std::uint8_t* tiled, std::uint8_t* tiled_scales,
                         int expert_count, cudaStream_t stream = nullptr);
@@ -67,5 +68,17 @@ cudaError_t run_tiled_tp4(Arguments args, int tokens, WideRoutingPlan* plan,
                           cudaStream_t stream = nullptr);
 cudaError_t run_panel_tp4(Arguments args, int tokens, WideRoutingPlan* plan,
                           cudaStream_t stream = nullptr);
+
+// One routing pass for a longer prefill. Allocate activated/projected for
+// the full token count. The regular execution path still uses 2048-row chunks.
+struct PrefillRoutingPlan {
+    static constexpr int capacity = 4096;
+    int size;
+    int counts[experts / 2];
+    int routes[experts / 2][capacity];
+    int tiles[experts / 2 + capacity * topk / 64];
+};
+cudaError_t run_prefill_tp4(Arguments args, int tokens, PrefillRoutingPlan* plan,
+                            cudaStream_t stream = nullptr);
 
 }  // namespace cloudsllm::moe

@@ -2,6 +2,7 @@
 #include "cloudsllm/moe_layout.hpp"
 
 #include <cuda_fp4.h>
+#include <type_traits>
 
 namespace cloudsllm::moe {
 namespace {
@@ -111,10 +112,10 @@ __global__ void make_tiles(RoutingPlan* plan, int local) {
         plan->tiles[base + j / 8][j % 8] = j < count ? plan->routes[e][j] : -1;
 }
 
-template<int Width>
-__global__ void make_wide_tiles(WideRoutingPlan* plan) {
-    constexpr int groups_per_expert = max_wide_tokens / Width;
-    static_assert(max_wide_tokens % Width == 0);
+template<int Width, class Plan>
+__global__ void make_wide_tiles(Plan* plan) {
+    constexpr int groups_per_expert = Plan::capacity / Width;
+    static_assert(Plan::capacity % Width == 0);
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= experts / 2 || !plan->counts[e]) return;
     const int groups = (plan->counts[e] + Width - 1) / Width;
@@ -214,7 +215,7 @@ __device__ __forceinline__ void store(Arguments a, int route, int row, float gat
 // Apply the same within-group K permutation to W and x, avoiding a transpose.
 template<bool Up, int I>
 __global__ void grouped(Arguments a, const RoutingPlan* plan) {
-    if (blockIdx.y >= plan->size) return;
+    if (blockIdx.y >= static_cast<unsigned>(plan->size)) return;
     constexpr int K = Up ? hidden : I;
     const int* tile = plan->tiles[blockIdx.y];
     const int lane = threadIdx.x, pair = (lane % 4) * 2;
@@ -300,7 +301,7 @@ __device__ __forceinline__ void wide_rows(const Arguments& a, int expert, const 
 
 template<bool Up, int Width, bool Tiled>
 __global__ void wide(Arguments a, const WideRoutingPlan* plan) {
-    if (blockIdx.y >= plan->size) return;
+    if (blockIdx.y >= static_cast<unsigned>(plan->size)) return;
     constexpr int groups_per_expert = max_wide_tokens / Width;
     const int descriptor = plan->tiles[blockIdx.y];
     const int e = descriptor / groups_per_expert;
@@ -336,11 +337,13 @@ __device__ __forceinline__ void stage(InputPanel& panel, const bf16* x0, const b
 
 struct Fragment {
     uint4 p, q;
-    __device__ __forceinline__ void load(const Arguments& a, int block) {
-        const uint2 w = reinterpret_cast<const uint2*>(a.packed)[block * 32 + threadIdx.x];
-        const auto e = reinterpret_cast<const unsigned short*>(a.scales)[block * 8 + threadIdx.x / 4];
+    __device__ __forceinline__ void decode(uint2 w, unsigned short e) {
         p = restore(w.x, e & 255);
         q = restore(w.y, e >> 8);
+    }
+    __device__ __forceinline__ void load(const Arguments& a, int block) {
+        decode(reinterpret_cast<const uint2*>(a.packed)[block * 32 + threadIdx.x],
+               reinterpret_cast<const unsigned short*>(a.scales)[block * 8 + threadIdx.x / 4]);
     }
     __device__ __forceinline__ void accum(float4& sum, const uint4& x) const {
         mma(sum, p.x, q.x, p.y, q.y, x.x, x.y);
@@ -349,8 +352,23 @@ struct Fragment {
 };
 
 template<bool Up>
+__device__ __forceinline__ void store_panel(Arguments a, const int* routes, int n, int row,
+                                            const float4 (&first)[8], const float4 (&third)[8]) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int col = 8 * i + (threadIdx.x % 4) * 2;
+        const int left = col < n ? routes[col] : -1;
+        const int right = col + 1 < n ? routes[col + 1] : -1;
+        store<Up, tp_inner>(a, left, row, first[i].x, third[i].x);
+        store<Up, tp_inner>(a, right, row, first[i].y, third[i].y);
+        store<Up, tp_inner>(a, left, row + 8, first[i].z, third[i].z);
+        store<Up, tp_inner>(a, right, row + 8, first[i].w, third[i].w);
+    }
+}
+
+template<bool Up>
 __global__ void panel_project(Arguments a, const WideRoutingPlan* plan) {
-    if (blockIdx.y >= plan->size) return;
+    if (blockIdx.y >= static_cast<unsigned>(plan->size)) return;
     constexpr int K = Up ? hidden : tp_inner;
     constexpr int groups_per_expert = max_wide_tokens / 64;
     static_assert(K % 128 == 0 && warps == 4);
@@ -396,16 +414,103 @@ __global__ void panel_project(Arguments a, const WideRoutingPlan* plan) {
         }
         __syncthreads();
     }
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int col = 8 * i + (lane % 4) * 2;
-        const int left = col < n ? routes[col] : -1;
-        const int right = col + 1 < n ? routes[col + 1] : -1;
-        store<Up, tp_inner>(a, left, row, first[i].x, third[i].x);
-        store<Up, tp_inner>(a, right, row, first[i].y, third[i].y);
-        store<Up, tp_inner>(a, left, row + 8, first[i].z, third[i].z);
-        store<Up, tp_inner>(a, right, row + 8, first[i].w, third[i].w);
+    store_panel<Up>(a, routes, n, row, first, third);
+}
+
+// One 64-column stage includes both the input and the compressed matrices.
+// A warp copies two adjacent 16x32 weight tiles with one vector per lane.
+template<bool Up>
+struct Prefetch {
+    uint4 x[2][8][32];
+    uint2 weights[Up ? 2 : 1][warps][64];
+    unsigned short scales[Up ? 2 : 1][warps][16];
+
+    __device__ __forceinline__ static void copy16(void* dst, const void* src) {
+        const auto smem = static_cast<unsigned>(__cvta_generic_to_shared(dst));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                     :: "r"(smem), "l"(src) : "memory");
     }
+
+    __device__ __forceinline__ void issue(const Arguments& a, int base,
+                                           const bf16* x0, const bf16* x1, int step) {
+        using namespace layout::panel;
+        const int lane = threadIdx.x, warp = threadIdx.y;
+#pragma unroll
+        for (int f = 0; f < 2; ++f) {
+            const int k = step * depth + column(lane, f);
+            copy16(&x[f][warp][lane], x0 + k);
+            copy16(&x[f][warp + 4][lane], x1 + k);
+        }
+#pragma unroll
+        for (int p = 0; p < (Up ? 2 : 1); ++p) {
+            const int block = base + step * 2 + p * 2 * blocks_per_matrix;
+            copy16(&weights[p][warp][lane * 2], a.packed + block * 256 + lane * 16);
+            if (lane < 2)
+                copy16(&scales[p][warp][lane * 8], a.scales + block * 16 + lane * 16);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
+
+    __device__ __forceinline__ Fragment fragment(int p, int f) const {
+        Fragment result;
+        result.decode(weights[p][threadIdx.y][f * 32 + threadIdx.x],
+                      scales[p][threadIdx.y][f * 8 + threadIdx.x / 4]);
+        return result;
+    }
+};
+
+template<bool Up>
+__global__ void prefill_project(Arguments a, const PrefillRoutingPlan* plan) {
+    using namespace layout::panel;
+    if (blockIdx.y >= static_cast<unsigned>(plan->size)) return;
+    constexpr int K = Up ? hidden : tp_inner;
+    constexpr int steps = K / depth, per_expert_tiles = PrefillRoutingPlan::capacity / width;
+    static_assert(K % depth == 0 && steps >= 2 && stages == 3 && warps == 4);
+    static_assert(stages * sizeof(Prefetch<Up>) <= 48 * 1024);
+    const int descriptor = plan->tiles[blockIdx.y];
+    const int e = descriptor / per_expert_tiles;
+    const int offset = (descriptor % per_expert_tiles) * width;
+    const int* routes = plan->routes[e] + offset;
+    const int n = plan->counts[e] - offset;
+    if (n <= 8) return wide_rows<Up, 1, true>(a, e, routes, n);
+    if (n <= 16) return wide_rows<Up, 2, true>(a, e, routes, n);
+    if (n <= 32) return wide_rows<Up, 4, true>(a, e, routes, n);
+
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    const int row_block = blockIdx.x * warps + warp;
+    const int base = (e * 3 + (Up ? 0 : 1)) * blocks_per_matrix + row_block * (K / 32);
+    const auto input = [&](int row) {
+        const int r = routes[row < n ? row : 0];
+        return Up ? a.input + (r / topk) * K : a.activated + r * K;
+    };
+    const bf16* x0 = input(input_row(warp, lane, 0));
+    const bf16* x1 = input(input_row(warp, lane, 1));
+    __shared__ Prefetch<Up> ring[stages];
+    float4 first[8]{}, third[8]{};
+    ring[0].issue(a, base, x0, x1, 0);
+    ring[1].issue(a, base, x0, x1, 1);
+#pragma unroll 1
+    for (int step = 0; step < steps; ++step) {
+        if (step + 1 < steps) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else asm volatile("cp.async.wait_group 0;" ::: "memory");
+        // All readers have finished step-1 before step+2 reuses its storage.
+        __syncthreads();
+        if (step + 2 < steps) ring[buffer(step + 2)].issue(a, base, x0, x1, step + 2);
+        const auto& panel = ring[buffer(step)];
+#pragma unroll 1
+        for (int f = 0; f < 2; ++f) {
+            const auto a1 = panel.fragment(0, f);
+            Fragment a3;
+            if constexpr (Up) a3 = panel.fragment(1, f);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint4 x = panel.x[f][i][lane];
+                a1.accum(first[i], x);
+                if constexpr (Up) a3.accum(third[i], x);
+            }
+        }
+    }
+    store_panel<Up>(a, routes, n, row_block * 16 + lane / 4, first, third);
 }
 
 __global__ void combine(Arguments a) {
@@ -470,10 +575,10 @@ cudaError_t run_grouped_tp4(Arguments a, int tokens, RoutingPlan* plan, cudaStre
     return launch_grouped<intermediate / 4>(a, tokens, experts / 2, plan, stream);
 }
 
-template<int Width, bool Tiled, bool Panel = false>
-cudaError_t launch_wide(Arguments a, int tokens, WideRoutingPlan* plan, cudaStream_t stream) {
-    if (tokens < 1 || tokens > max_wide_tokens || !plan) return cudaErrorInvalidValue;
-    auto status = cudaMemsetAsync(plan, 0, offsetof(WideRoutingPlan, routes), stream);
+template<int Width, bool Tiled, bool Panel = false, class Plan>
+cudaError_t launch_wide(Arguments a, int tokens, Plan* plan, cudaStream_t stream) {
+    if (tokens < 1 || tokens > Plan::capacity || !plan) return cudaErrorInvalidValue;
+    auto status = cudaMemsetAsync(plan, 0, offsetof(Plan, routes), stream);
     if (status != cudaSuccess) return status;
     const int routes = tokens * topk;
     bucket<<<(routes + 127) / 128, 128, 0, stream>>>(a, routes, plan);
@@ -482,7 +587,11 @@ cudaError_t launch_wide(Arguments a, int tokens, WideRoutingPlan* plan, cudaStre
     const int groups = bound < routes ? bound : routes;
     const dim3 block(32, warps);
     const dim3 up_grid(tp_inner / (warps * 16), groups), down_grid(hidden / (warps * 16), groups);
-    if constexpr (Panel) {
+    if constexpr (std::is_same_v<Plan, PrefillRoutingPlan>) {
+        static_assert(Width == layout::panel::width && Tiled);
+        prefill_project<true><<<up_grid, block, 0, stream>>>(a, plan);
+        prefill_project<false><<<down_grid, block, 0, stream>>>(a, plan);
+    } else if constexpr (Panel) {
         static_assert(Width == 64 && Tiled);
         panel_project<true><<<up_grid, block, 0, stream>>>(a, plan);
         panel_project<false><<<down_grid, block, 0, stream>>>(a, plan);
@@ -515,5 +624,8 @@ cudaError_t run_tiled_tp4(Arguments a, int tokens, WideRoutingPlan* plan, cudaSt
 
 cudaError_t run_panel_tp4(Arguments a, int tokens, WideRoutingPlan* plan, cudaStream_t stream) {
     return launch_wide<64, true, true>(a, tokens, plan, stream);
+}
+cudaError_t run_prefill_tp4(Arguments a, int tokens, PrefillRoutingPlan* plan, cudaStream_t stream) {
+    return launch_wide<layout::panel::width, true>(a, tokens, plan, stream);
 }
 }  // namespace cloudsllm::moe

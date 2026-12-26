@@ -10,6 +10,19 @@ namespace cloudsllm::moe::layout {
 #define CLOUDSLLM_HD
 #endif
 
+// A CTA stages 64 assignments x 64 columns per step. Two 32-column
+// fragments for a 16-row warp are contiguous in the prepacked matrix.
+namespace panel {
+inline constexpr int stages = 3, width = 64, depth = 64;
+CLOUDSLLM_HD constexpr int input_row(int warp, int lane, int half) {
+    return (warp + 4 * half) * 8 + lane / 4;
+}
+CLOUDSLLM_HD constexpr int column(int lane, int fragment) {
+    return fragment * 32 + (lane % 4) * 8;
+}
+CLOUDSLLM_HD constexpr int buffer(int step) { return step % stages; }
+} // namespace panel
+
 // A 32-bit word holds four adjacent pairs of signed E2M1 nibbles. Each
 // 16-bit half below contains one member of every pair. Place the first
 // three signs and magnitudes so a shift and mask yield BF16 bit fields.

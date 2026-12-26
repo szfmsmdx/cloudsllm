@@ -47,6 +47,10 @@ def check(lib, past, steps):
         layout = Layout(pages.data_ptr(), lengths.data_ptr(), cols,b,steps,rows,span,rank)
         args = [a.data_ptr() for a in (q,w,k,x,index[rank],bank[rank],scores[rank])]
         assert lib.index_test(layout, *args, stream) == 0
+        tiled = torch.empty_like(scores[rank])
+        assert lib.compare_score(layout, q.data_ptr(), w.data_ptr(), index[rank].data_ptr(),
+                                 tiled.data_ptr(), 1, stream) == 0
+        torch.testing.assert_close(tiled, scores[rank], atol=0, rtol=0)
     assert scores[:,b*steps:].isneginf().all()
     truth = (torch.einsum("bthd,bsd->bths",q.float(),history.float()).relu() *
              w.float().unsqueeze(-1)).sum(2)/64
@@ -69,6 +73,7 @@ if __name__ == "__main__":
     torch.manual_seed(1057)
     lib = ct.CDLL(sys.argv[1])
     lib.index_test.argtypes = [Layout]+[P]*8
+    lib.compare_score.argtypes = [Layout,P,P,P,P,I,P]
     lib.gather_test.argtypes = [Layout,P,P,I,P,P]
-    for a, t in [([0],1),([0,63,129],5),([0,55,99],65),([2044,4094],5),([131067],5)]:
+    for a, t in [([0],1),([0,63,129],5),([0,55,99],65),([2044,4094],5),([131067],5),([0,61,517],4),([42,1007],64),([1728],256)]:
         check(lib,a,t)

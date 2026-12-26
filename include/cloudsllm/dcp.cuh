@@ -25,6 +25,8 @@ cudaError_t store(Layout map, const bf* kv, const bf* keys, uint8_t* values,
                   bf* index, cudaStream_t stream);
 cudaError_t score(Layout map, const bf* q, const bf* weights, const bf* index,
                   float* scores, cudaStream_t stream);
+cudaError_t score_tiled(Layout map, const bf* q, const bf* weights, const bf* index,
+                        float* scores, cudaStream_t stream);
 // top indices encoded as (peer * local_span + position / 8), or -1 when masked.
 // Unpack selected rows for this rank's contiguous query slice.
 cudaError_t gather(Layout map, Peers peers, const int64_t* selected, int count,
