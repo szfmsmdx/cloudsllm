@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <ATen/ATen.h>
 #include <c10/core/InferenceMode.h>
+#include <c10/cuda/CUDAStream.h>
 #include <iostream>
 #include <list>
 #include <optional>
@@ -173,6 +174,9 @@ public:
             timing::mark(timing::Stage::draft);
             if (!cmd.arg) {
                 timer_.stop();
+                // Make the next admission decision after this wide block,
+                // not a second block ahead of actual GPU progress.
+                if (cmd.steps>=8192) c10::cuda::getCurrentCUDAStream().synchronize();
                 return {};
             }
             auto next=sample_target(logits.squeeze(1),at::rand({b},fp));
@@ -234,6 +238,12 @@ class Scheduler {
     int rounds_=0;
     schedule::LongPrefill long_prefill_=schedule::long_prefill(option("CLOUDSLLM_LONG_PREFILL"));
     bool refill_=option("CLOUDSLLM_REFILL")=="1", replenished_=false;
+    const bool wide_=option("CLOUDSLLM_WIDE4")=="1";
+    const bool drain_=wide_ && cfg_.prefill_chunk>=8192 &&
+        long_prefill_==schedule::LongPrefill::large && option("CLOUDSLLM_DRAIN4")=="1";
+    const schedule::Overlap overlap_=wide_ && refill_ && cfg_.prefill_chunk>=8192 &&
+        long_prefill_==schedule::LongPrefill::large
+        ? schedule::overlap(option("CLOUDSLLM_OVERLAP5")) : schedule::Overlap::off;
     void activate(std::span<const PagePool::PageId> ids) {
         if (!storage_.enabled() || ids.empty()) return;
         auto transfers=storage_.pin(ids);
@@ -329,14 +339,27 @@ class Scheduler {
             remove(t);
         }
     }
-    void prefill(const std::vector<Task*>& waiting) {
+    bool pressure(const Task& body) const {
+        return schedule::pressure(overlap_,stats_->queued.load(),cfg_.prefill_batch,free_.size(),
+                                  replenished_,body.started);
+    }
+    void prefill(const std::vector<Task*>& waiting,bool shared) {
         std::vector<schedule::Pending> info;
         for (auto* row : waiting) {
             info.push_back({int(row->sequence.committed_tokens()),int(row->client->input.prompt.size())});
         }
-        auto plan=schedule::make_plan(info,cfg_.prefill_chunk,cfg_.prefill_batch,long_prefill_);
+        const bool alone=wide_ && active_.size()==1 &&
+            stats_->queued.load()==uint64_t(!waiting.front()->started);
+        const bool allow=shared && !pressure(*waiting.front());
+        auto budget=schedule::shared_budget(overlap_,cfg_.prefill_chunk,allow);
+        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow);
         if (!plan.final) replenished_=false;
         int count=plan.steps;
+        if (option("CLOUDSLLM_PLAN4_LOG")=="1") {
+            std::cerr<<"plan4 rows="<<plan.rows.size()<<" steps="<<count
+                     <<" start="<<info[plan.rows.front()].start<<" final="<<plan.final
+                     <<" active="<<active_.size()<<" alone="<<alone<<"\n";
+        }
         HostStep h;
         for (auto index : plan.rows) {
             auto& task=*waiting[index];
@@ -444,8 +467,16 @@ public:
                 if (pending.size()>previous) replenished_=true;
             }
             int n=verify.size()+single.size();
-            if (!pending.empty() && rounds_>=schedule::gap(n,cfg_.max_active,cfg_.decode_interval)) {
-                prefill(pending);
+            const bool near_finish=drain_ && n && single.empty() && pending.size()==1 &&
+                !tail && !stats_->queued.load() && std::all_of(verify.begin(),verify.end(),[&](Task* r) {
+                    return r->client->output.remaining()<=Word(cfg_.decode_interval*block);
+                });
+            bool shared=schedule::competing(overlap_,n,int(single.size()),int(pending.size()),
+                                            tail,pending.empty() || pressure(*pending.front()));
+            bool burst=shared && overlap_==schedule::Overlap::balanced;
+            if (!pending.empty() && rounds_>=schedule::gap(n,cfg_.max_active,cfg_.decode_interval,
+                                                          near_finish || burst)) {
+                prefill(pending,schedule::widen(overlap_,shared,n,cfg_.max_active));
                 rounds_=0;
             } else if (n) {
                 decode(verify,true);

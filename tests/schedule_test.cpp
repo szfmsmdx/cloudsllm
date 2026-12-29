@@ -6,6 +6,39 @@
 int main() {
     using namespace cloudsllm::schedule;
     assert(gap(0,48,4)==0 && gap(1,48,4)==1 && gap(12,48,4)==2 && gap(47,48,4)==4);
+    assert(gap(0,48,4,true)==0 && gap(1,48,4,true)==4 && gap(3,48,2,true)==2);
+    {
+        const auto mix=overlap("balanced");
+        assert(overlap("")==Overlap::off && overlap("0")==Overlap::off);
+        try { (void)overlap("invalid"); assert(false); } catch (const std::invalid_argument&) {}
+        assert(competing(mix,2,0,1,false,false));
+        assert(!competing(Overlap::off,2,0,1,false,false));
+        assert(!competing(mix,2,0,1,false,true)); // arrival
+        assert(!competing(mix,2,0,1,true,false)); // tail
+        assert(!competing(mix,2,0,2,false,false));
+        assert(!competing(mix,2,1,1,false,false));
+        assert(!competing(mix,0,0,1,false,false));
+        assert(shared_budget(mix,16384,false)==16384);
+        assert(shared_budget(mix,16384,true)==8192);
+        assert(shared_budget(mix,4096,true)==4096);
+        const auto speed=overlap("throughput");
+        assert(shared_budget(speed,16384,true)==16384);
+        assert(widen(speed,true,11,48) && !widen(speed,true,12,48));
+        assert(!widen(speed,false,1,48) && !widen(mix,false,1,48));
+        assert(widen(mix,true,5,48));
+        const auto flow=overlap("sustained");
+        assert(widen(flow,true,11,48) && !widen(flow,true,12,48));
+        assert(!pressure(flow,3,4,3,true,true)); // exactly one refill
+        assert(pressure(flow,4,4,4,true,true));
+        assert(pressure(flow,2,4,1,true,true));
+        assert(pressure(flow,1,1,4,true,true));
+        assert(pressure(flow,1,4,4,true,false));
+        assert(pressure(flow,1,4,4,false,true));
+        assert(pressure(speed,1,4,4,true,true));
+        assert(!pressure(mix,0,4,0,true,true));
+        // The gap is a ceiling, independent of the actual accepted count.
+        for (int i=1;i<=47;++i) assert(gap(i,48,4,competing(mix,i,0,1,false,false))==4);
+    }
     std::array<Pending,4> same;
     same.fill({0,4085});
     auto a=make_plan(same,2048,4);
@@ -24,6 +57,36 @@ int main() {
     assert(row_limit(262144,long_prefill("0"))==4096);
     assert(row_limit(524288,medium)==2048 && row_limit(524289,medium)==1024);
     assert(row_limit(524288,large)==4096 && row_limit(1048576,large)==2048);
+    {
+        std::array<Pending,1> single{{{327680,360449}}};
+        assert(make_plan(single,16384,4,large).steps==4096);
+        assert(make_plan(single,16384,4,large,true).steps==16384);
+        assert(make_plan(single,8192,4,large,true).steps==8192);
+        assert(make_plan(single,16384,4,medium,true).steps==2048);
+        assert(make_plan(same,16384,4,large,true).steps==1024);
+        single.front()={516096,530000};
+        assert(make_plan(single,16384,4,large,true).steps==8192);
+        single.front()={524288,550000};
+        assert(make_plan(single,16384,4,large,true).steps==2048);
+        single.front()={4096,12288};
+        assert(make_plan(single,16384,4,large,true).steps==4096);
+        single.front()={12032,12288};
+        auto tail=make_plan(single,16384,4,large,true);
+        assert(tail.final && tail.steps==256);
+        // Every body piece covers new tokens and ends at a reusable page.
+        for (int limit : {8192,16384}) {
+            single.front()={0,327784};
+            int chunks=0;
+            while (!single.front().tail()) {
+                auto plan=make_plan(single,limit,4,large,true);
+                assert(!plan.final && plan.steps==limit);
+                single.front().start+=plan.steps;
+                ++chunks;
+            }
+            assert(chunks==327680/limit);
+            assert(make_plan(single,limit,4,large,true).steps==104);
+        }
+    }
     assert(can_admit(true,false,false,true) && !can_admit(false,false,false,false));
     assert(can_admit(false,true,false,false) && !can_admit(false,true,true,false));
     assert(!can_admit(false,true,false,true));

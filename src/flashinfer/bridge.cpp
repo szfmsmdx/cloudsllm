@@ -161,8 +161,9 @@ constexpr DLDataType bf{kDLBfloat,16,1}, fp{kDLFloat,32,1}, u8{kDLUInt,8,1},
                      mx{kDLFloat8_e4m3fn,8,1}, i32{kDLInt,32,1};
 
 void launch(FiRun& a) {
-    check(moe && a.tokens > 0 && a.tokens <= 8192 && (a.ep == 0 || a.ep == 1),
-          "initialize first, provide valid EP and T=1..8192");
+    const bool wide_k31=a.tokens==16384 && a.precision==2 && a.route==1 && !a.deferred;
+    check(moe && a.tokens > 0 && (a.tokens<=8192 || wide_k31) && (a.ep==0 || a.ep==1),
+          "initialize first, provide valid EP and T=1..8192 or K31 16384");
     check(a.arena && uintptr_t(a.arena)%256 == 0 && a.capacity, "invalid CUDA arena");
     check(a.precision >= 0 && a.precision <= 2 && a.route >= 0 && a.route <= 2, "bad mode");
     check(a.tactic >= -1 && (a.tile == -1 || a.tile == 8 || a.tile == 16 ||
@@ -243,7 +244,8 @@ extern "C" const char* fi_configs(int tokens, int precision, int* pairs, int cap
     last_error.clear();
     try {
         check(moe && configs && count && capacity >= 0 && (capacity == 0 || pairs)
-              && tokens > 0 && tokens <= 8192 && precision >= 0 && precision <= 2, "bad config query");
+              && tokens > 0 && (tokens<=8192 || (tokens==16384 && precision==2))
+              && precision >= 0 && precision <= 2, "bad config query");
         constexpr int BF16 = 0x101000, MXFP8 = 0x110080d, MXFP4 = 0x110040c;
         auto values = ffi::Function::InvokeExternC(nullptr, configs, precision ? MXFP8 : BF16,
                           MXFP4, 0, 16, 3584, 3584, 768, 448, 10, true, 0, false, tokens, false)

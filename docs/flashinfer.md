@@ -73,3 +73,42 @@ torchrun --standalone --nproc-per-node=8 tools/network_probe.py \
 只支持一进程一卡，同一条串行 CUDA 流。首次加载专家层会检查验证宽度、阈值边界、若干预填形状和全远端路由。缺库、接口不兼容、工作区不足或检查失败时终止，不自动回退。其他形状在首次执行时仍可能报错，图捕获前需先预热实际形状。
 
 默认 `CLOUDSLLM_FI_CAP=4096`，可设 240–8192。每 rank 的 `CLOUDSLLM_FI_ARENA_MIB` 默认 2048，允许 128–8192，另有输入、输出和路由缓冲区。默认关闭 PDL。可选调优时给单 rank、单层、单模式的真实权重测试加 `--tune 8`，将输出保存后用 `python3 tests/flashinfer/tactics.py INPUT OUTPUT` 生成配置。仅当复测有提升时才会写入。换库或改变输入分布应重新测量。默认不设置 `CLOUDSLLM_FI_TACTICS`。
+
+## WIDE4 单请求长预填
+
+启用上面的 `k31` 配置后，在八卡初始化和执行时均设：
+
+```sh
+export CLOUDSLLM_WIDE4=1 CLOUDSLLM_TENSOR_GATE=rows4:2048,4096
+export CLOUDSLLM_ROUTER3=2 CLOUDSLLM_MX3=1 CLOUDSLLM_TAIL3=1
+```
+
+```text
+B=1，T=8192 或 16384
+  → 每卡计算 T/8 行 FP32 门控，融合 Top-16，AllGather 全局路由
+  → 每卡量化全部 T 行 latent；若开启 LATENT4，则只计算、量化本卡 T/8 行再多播
+  → EP2 × TP4 计算本地专家
+  → FI 直接写本卡 BF16 [T,3584] 对称区
+  → NVLS 分片规约与投影
+```
+
+[LATENT4](latent4.md) 开启后，FI 直接接收已有的 MXFP8 面板和尺度。门控可单独用 `CLOUDSLLM_GATE4=1` 改为 BF16 输入、FP32 输出的矩阵乘法。权重和输入本来就是 BF16，累加顺序会影响边界专家选择。关闭后仍先把两个输入提升到 FP32。
+
+16K 单发只用于已量化输入、独立 FP32 路由权重、FI 本地 BF16 归约。不开 TAIL3 时保留原 FP32 输出和归约入口。常规形状、混批和验证仍受原 `CLOUDSLLM_FI_CAP` 控制。
+
+| `CLOUDSLLM_FI_WIDE_CAP` | 8192 / 16384 行的 FI 次数（每层） | 共用工作区默认值，MiB/卡 |
+|---:|---:|---:|
+| 16384（默认） | 1 / 1 | 5120 |
+| 8192 | 1 / 2 | 3072 |
+| 4096 | 2 / 4 | 2048 |
+
+显式 `CLOUDSLLM_FI_ARENA_MIB` 优先。容量和工作区在加载权重时确定，所有层串行复用；工作区不足直接报错。在首层预检中给直写目标填入 NaN，再核对两档全量结果的有限性和返回地址。查 `fi072_ready` 的 `wide_cap`、`peak_preflight_bytes`；运行时查 `[fi4]` 的 `T`、`launch`、`calls`、`arena_used` 和 `direct_bf16`，不要仅按启动开关判断。
+
+单层先用八卡同机启动器执行 [wide4.py](../tests/flashinfer/wide4.py)：
+
+```sh
+PYTHONPATH="$CLOUDSLLM_FI_LIB:." torchrun --master-addr=127.0.0.1 --nproc-per-node=8 \
+    tests/flashinfer/wide4.py "$MODEL"
+```
+
+使用真实门控、降维及专家权重和合成 BF16 隐态。比较四、八分片与原全量门控，核对量化和尺度字节，再对同一批输入按 4096、8192 和整块执行本地 FI。每卡报告工作区使用量、七轮 CUDA 事件中位数和整块相对 4096 分片的误差；局部相对 L2 筛查阈值为 0.005。计时含路由编码、量化、专家及 BF16 写回，不含门控、降维和跨卡通信。成功标记为 `WIDE4 front: pass`。显存受限可传 `--cap 8192 --arena-mib 3072`，保留 16K 输入但不测试 16K 单发。

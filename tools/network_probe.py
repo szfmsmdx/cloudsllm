@@ -11,16 +11,74 @@ import torch.distributed as dist
 import _cloudsllm as C
 
 
+def _arena_mib():
+    # A rank that takes a different branch can strand its peers in a native
+    # collective. Agree on modes over CPU Gloo before NCCL, KDA, or NVLS.
+    # Keep paths, the rest of the environment and rank-local logging private.
+    flags = (
+        "PEER_MIB", "KDA3", "MIX3", "TAIL3", "WIDE4", "REDUCE4", "SHARED5",
+        "INDEX3", "INDEX3_NCCL", "INDEX3_AUDIT", "PICK3", "PICK3_AUDIT",
+        "SCORE5", "SCORE5_AUDIT", "LOCAL_KV4", "LOCAL_KV4_AUDIT",
+        "MLA4", "MLA4_SMALL", "MLA4_PACK", "MLA4_AUDIT",
+        "TENSOR_GATE", "ROUTER3", "ROUTER3_AUDIT", "GATE4", "GATE4_AUDIT",
+        "LATENT4", "LATENT4_AUDIT", "MX3", "MX3_SHADOW",
+        "TILED_INDEX", "RADIX_TOPK", "PUSH_SCORES", "RADIX_TOPP", "STABLE_CDF",
+    )
+    modes = {key: os.getenv("CLOUDSLLM_" + key, "0") for key in flags}
+    for key in ("DSA", "MOE_LAYOUT", "LATENT4_IMPL", "FI_PRECISION", "FI_ROUTE",
+                "FI_REDUCTION", "FI_CAP", "FI_WIDE_CAP", "FI_PDL"):
+        modes[key] = os.getenv("CLOUDSLLM_" + key)
+    peers = [None] * 8
+    dist.all_gather_object(peers, modes)
+    mismatch = ["CLOUDSLLM_" + key for key in modes
+                if any(peer[key] != modes[key] for peer in peers)]
+    if mismatch:
+        raise ValueError("Inconsistent TP8 modes: " + ", ".join(mismatch))
+
+    wide = modes["WIDE4"] == "1"
+    index = modes["INDEX3"] == "1" and modes["INDEX3_NCCL"] != "1"
+    local_kv = wide and modes["LOCAL_KV4"] == "1"
+    if modes["TAIL3"] == "1" or index or local_kv:
+        return 560 if wide else 140
+    return 0
+
+
 def rendezvous():
     rank = int(os.environ["LOCAL_RANK"])
     if int(os.environ["WORLD_SIZE"]) != 8 or int(os.environ["RANK"]) != rank:
         raise ValueError("Expected 8 local torchrun ranks")
     torch.cuda.set_device(rank)
     dist.init_process_group("gloo")
+    data_mib = _arena_mib()
+    if os.getenv("CLOUDSLLM_KDA3") == "2":
+        if __package__:
+            from . import kda_init3
+        else:
+            import kda_init3
+        kda_init3.initialize(C.__file__)
     # Use CPU rendezvous only. All model communication goes through the native group.
     key = torch.tensor(list(C.unique_id()), dtype=torch.uint8) if not rank else torch.empty(128, dtype=torch.uint8)
     dist.broadcast(key, src=0)
-    return C.Parallel(bytes(key.tolist()), rank), rank
+    group = C.Parallel(bytes(key.tolist()), rank)
+    if data_mib:
+        from torch._C._distributed_c10d import _SymmetricMemory
+        # Set up the NVLS alias once, outside graph capture. All kernels and
+        # runtime barriers are native; no c10d collectives on the model path.
+        device = torch.device("cuda", rank)
+        sym = _SymmetricMemory.empty_strided_p2p(
+            ((data_mib+2) << 19,), [1], torch.bfloat16, device, dist.group.WORLD.group_name)
+        handle = _SymmetricMemory.rendezvous(sym)
+        ready = bool(handle and handle.multicast_ptr and handle.world_size == 8)
+        sym[data_mib << 19:].zero_()
+        torch.cuda.synchronize()
+        # This replaces the post-zero barrier. Every rank must see a usable
+        # multicast alias before any rank can attach or launch a kernel.
+        count = torch.tensor(int(ready), dtype=torch.int32, device="cpu")
+        dist.all_reduce(count)
+        if count.item() != 8:
+            raise RuntimeError("TP8 requires NVLS multicast support on every rank")
+        group.attach_tail3(sym, handle.multicast_ptr, handle)
+    return group, rank
 
 
 def report(rank, name, **kwargs):

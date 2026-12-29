@@ -46,9 +46,6 @@ struct Verify::Impl {
     std::optional<DistributedDraft> dp;
     std::map<Shape,int> visits;
     std::map<Shape,Replay> cached;
-    // Replay graphs share scratch storage. They never overlap, and the
-    // output frame is consumed before any subsequent graph is launched.
-    at::cuda::MempoolId_t pool = at::cuda::graph_pool_handle();
 
     Impl(Network& n,Draft* d,Parallel& g,bool distributed,int graphs)
         :net(n),draft(d),group(g),limit(graphs) {
@@ -125,7 +122,9 @@ Tensor Verify::run(const Tensor& slots,const Tensor& lengths,const Tensor& pages
         auto gate=at::ones({1},slots.options());
         m.group.reduce(gate);
         c10::cuda::getCurrentCUDAStream().synchronize();
-        r.graph.capture_begin(m.pool);
+        // The scheduler can replay shapes in any order, not just capture order.
+        // Keep each graph's scratch allocations private for its lifetime.
+        r.graph.capture_begin(at::cuda::graph_pool_handle());
         r.result=m.step(r.slots,r.lengths,r.pages,r.anchor,shape.span,r.uniforms);
         r.graph.capture_end();
         if (!m.group.rank()) {
