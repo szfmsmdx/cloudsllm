@@ -8,6 +8,13 @@ TORCH ?= $(SITE)/torch
 NCCL ?= $(SITE)/nvidia/nccl
 ARCH ?= sm_103a
 OUT ?= build/gpu
+# Keep the experimental BF16 Q-A normalization in a separate build tree.
+ifeq ($(QA_RMS),1)
+override OUT := $(OUT)/qa-rms
+endif
+ifeq ($(SHORTLIST_TOPK),1)
+override OUT := $(OUT)/shortlist
+endif
 ifeq ($(FLASHINFER),1)
 override OUT := $(OUT)/flashinfer
 endif
@@ -17,15 +24,31 @@ HOST := $(COMMON) -fPIC -fopenmp -fvisibility=hidden -I$(PYINC) -I$(TORCH)/inclu
 LINK := -L$(TORCH)/lib -L$(NCCL)/lib -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH)/lib:$(NCCL)/lib:$(CUDA_HOME)/lib64 \
         -ltorch_python -ltorch -ltorch_cuda -ltorch_cpu -lc10_cuda -lc10 -lcudart -l:libnccl.so.2
 OBJECTS := $(addprefix $(OUT)/,weights.o draft.o checkpoint.o distributed_draft.o verify.o experts.o reduce.o reduce_aten.o kda.o kda_prefill.o moe.o ops.o dcp.o compact_attention.o stage.o select.o nucleus.o nucleus_aten.o paged.o network.o scheduler.o timing.o server.o bindings.o)
+OBJECTS += $(addprefix $(OUT)/,kda3.o index3.o mix3.o tail3.o router3.o reduce4.o mla4_pack.o)
+LINK += -lcublasLt -L$(CUDA_HOME)/lib64/stubs -lcuda
 $(OUT)/_cloudsllm.so: $(OBJECTS)
 	$(CXX) -shared -fopenmp $^ $(LINK) -o $@
+ifeq ($(QA_RMS),1)
+$(OUT)/ops.o: COMMON += -DCLOUDSLLM_QA_RMS
+endif
+ifeq ($(SHORTLIST_TOPK),1)
+$(OUT)/select.o: COMMON += -DCLOUDSLLM_SHORTLIST_TOPK
+endif
 $(OUT)/%.o: src/%.cpp
 	@mkdir -p $(OUT)
 	$(CXX) $(HOST) -MMD -MP -c $< -o $@
+CUDA_TARGET = -arch=$(ARCH)
+$(OUT)/mix3.o $(OUT)/index3.o $(OUT)/tail3.o $(OUT)/reduce4.o: CUDA_TARGET = -gencode arch=compute_103a,code=sm_103a
 $(OUT)/%.o: src/%.cu
 	@mkdir -p $(OUT)
-	$(NVCC) $(COMMON) -arch=$(ARCH) -Xcompiler=-fPIC --expt-relaxed-constexpr -lineinfo -MMD -c $< -o $@
+	$(NVCC) $(COMMON) $(CUDA_TARGET) -Xcompiler=-fPIC --expt-relaxed-constexpr -lineinfo -MMD -c $< -o $@
 -include $(OBJECTS:.o=.d)
 ifeq ($(FLASHINFER),1)
 include tools/flashinfer.mk
+# Independent callback and publisher for the sparse MLA cubins.
+MLA4_PROVIDER ?= $(SITE)/flashinfer_jit_cache/providers/sm103a/jit_cache/fmha_gen/fmha_gen.so
+$(OUT)/_cloudsllm.so: | $(OUT)/mla4.so
+$(OUT)/mla4.so: src/mla4.cpp src/mla4.h $(FI_SRC)/bridge.cpp $(FI_SRC)/bridge.h
+	@mkdir -p $(OUT)
+	$(CXX) $(FI_DSO) -fvisibility=hidden -DMLA4_PROVIDER='"$(MLA4_PROVIDER)"' $< $(FI_TVM) $(FI_SSL) $(FI_CRYPTO) -ldl -o $@
 endif

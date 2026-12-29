@@ -21,9 +21,15 @@ struct Experts {
 #ifdef CLOUDSLLM_USE_FLASHINFER
     // The optional FI front mode consumes a float projection before MXFP8.
     bool fp32_latent() const;
+    at::Tensor forward_fp32(const Parallel& group, const at::Tensor& normed,
+                            const at::Tensor& projection, bool wide4=false,
+                            const at::Tensor& routed_slot={}) const;
 #endif
-    // BF16 [T,7168] and [T,3584] on this rank -> local FP32 [T,3584].
-    at::Tensor forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent) const;
+    // Local FP32 [T,3584], except that a wide K31 FI call may finalize
+    // directly to the caller's BF16 [T,3584] NVLS slot and return its view.
+    at::Tensor forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent,
+                       bool wide4=false, const at::Tensor& routed_slot={},
+                       const at::Tensor& mx_scales={}) const;
 
 private:
     enum class Layout { original, tiled, panel, prefill };

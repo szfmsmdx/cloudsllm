@@ -1,4 +1,5 @@
 #include "cloudsllm/server.hpp"
+#include "cloudsllm/matched.hpp"
 #include "cloudsllm/draft.hpp"
 #include "cloudsllm/distributed_draft.hpp"
 #include "cloudsllm/verify.hpp"
@@ -38,6 +39,10 @@ struct Profile {
 } // namespace
 
 PYBIND11_MODULE(_cloudsllm, m) {
+    py::class_<matched::Trace>(m,"MatchedTrace")
+        .def(py::init<>())
+        .def("begin",&matched::Trace::begin)
+        .def("end",&matched::Trace::end);
     py::class_<Profile>(m,"Profile")
         .def(py::init<>())
         .def("start",&Profile::start)
@@ -46,6 +51,9 @@ PYBIND11_MODULE(_cloudsllm, m) {
     m.def("unique_id", []() {return py::bytes(unique_id());});
     py::class_<Parallel, std::shared_ptr<Parallel>>(m,"Parallel")
         .def(py::init<const std::string&,int>(),Unlock())
+        .def("attach_tail3", [](Parallel& p, at::Tensor x, std::uint64_t mc, const py::object&) {
+            p.attach_tail3(std::move(x),mc);
+        }, py::keep_alive<1,4>())
         .def("broadcast",&Parallel::broadcast,Unlock())
         .def("gather",&Parallel::gather,Unlock());
     py::class_<Weights>(m,"Weights")

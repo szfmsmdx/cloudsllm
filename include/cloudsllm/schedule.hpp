@@ -47,7 +47,7 @@ constexpr bool can_admit(bool empty,bool refill,bool any_tail,bool replenished) 
 // Select a rectangular slice of real prompt tokens. Never advance any row
 // over padding, a snapshot boundary or the end of its own prompt.
 inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
-                      LongPrefill mode=LongPrefill::conservative) {
+                      LongPrefill mode=LongPrefill::conservative,bool wide_alone=false) {
     if (tasks.empty() || budget<1 || budget>16384 || max_rows<1 || max_rows>48)
         throw std::invalid_argument("Invalid prefill limits");
     for (auto p:tasks) if (p.start<0 || p.length<=p.start || p.length>(1<<20))
@@ -55,6 +55,13 @@ inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
     // Finishing an already processed prompt first reduces time to first token.
     auto first=std::find_if(tasks.begin(),tasks.end(),[](auto p){return p.tail();});
     const auto base=first==tasks.end()?tasks.front():*first;
+    // A large block is non-preemptible. Grow only a single uncontended
+    // body, never a tail, a padded rectangle or a block beyond the FP8 cap.
+    if (wide_alone && mode==LongPrefill::large && tasks.size()==1 && !base.tail()) {
+        for (int n : {16384,8192})
+            if (budget>=n && base.remaining()>=n && base.start+n<=524288)
+                return Plan{{0},n,false};
+    }
     Plan out{{},0,base.tail()};
     int cap=budget, remaining=base.remaining();
     for (std::size_t i=0;i<tasks.size() && int(out.rows.size())<max_rows;++i) {
@@ -81,8 +88,11 @@ inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
 
 // Keep decode moving during long prefill. Admit useful prompt work sooner
 // when the batch is small. Gap is measured in completed decode passes.
-inline int gap(int decoders,int limit,int ceiling) {
+inline int gap(int decoders,int limit,int ceiling,bool near_finish=false) {
     if (!decoders) return 0;
+    // A bounded decode burst can let the next prefill use a wide block.
+    // Even at zero acceptance it cannot postpone a body beyond ceiling.
+    if (near_finish) return ceiling;
     if (decoders*4<limit) return 1;
     if (decoders*2<limit) return std::min(2,ceiling);
     return ceiling;

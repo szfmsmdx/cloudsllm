@@ -4,7 +4,7 @@
 
 **当前进入八卡联调阶段。** 已实现 [C++20 / CUDA 短输入前向与投机验证探针](docs/probe.md)、[MXFP4 分组专家](docs/moe.md)、KDA 状态提交、模型索引和离线计分。[八卡流式服务](docs/service.md) 已接入跨卡分页、连续批处理和前缀复用，尚无正式胜负结论。目标与实验约定见 [AGENTS.md](AGENTS.md)。
 
-长上下文服务的测试配置见[分层缓存与启动参数](docs/service.md#长输入候选配置)。可选[本地专家算子](docs/flashinfer.md)与[四分片 FP32 门控](docs/router-rows.md)独立启用。[八卡诊断](docs/diagnostics.md)覆盖容量、回滚、换页、投机验证及各阶段耗时。长上下文 CUDA Graph 回放仍有未解决的输出差异，计分时保持关闭。
+复现 2048 / 4096 行预填时，先看[八卡快速预填配置及回退](docs/fast-prefill.md)。常规服务配置见[分层缓存与启动参数](docs/service.md#长输入候选配置)。可选[本地专家算子](docs/flashinfer.md)与[四分片 FP32 门控](docs/router-rows.md)独立启用。[八卡诊断](docs/diagnostics.md)覆盖容量、回滚、换页、投机验证及各阶段耗时。长上下文服务保持 `--graphs 0`，整网验证图只做独立诊断。
 
 ## 本地测试
 

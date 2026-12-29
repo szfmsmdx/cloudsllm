@@ -14,7 +14,7 @@ namespace cloudsllm::fi {
 struct Settings {
     std::filesystem::path libraries, package;
     int precision = -1, route = -1, deferred = -1;
-    int pdl = 0, capacity = 4096, arena_mib = 2048;
+    int pdl = 0, capacity = 4096, arena_mib = 2048, wide_capacity = 0;
     std::map<int,std::pair<int,int>> tactics;
 
     static std::string required(const char* name) {
@@ -58,7 +58,14 @@ struct Settings {
             throw std::runtime_error("k31 activation, routing and local reduction must be selected together");
         pdl = integer("CLOUDSLLM_FI_PDL",0,0,1);
         capacity = integer("CLOUDSLLM_FI_CAP",4096,240,8192);
-        arena_mib = integer("CLOUDSLLM_FI_ARENA_MIB",2048,128,8192);
+        if (auto* v=std::getenv("CLOUDSLLM_WIDE4"); v && std::string_view(v)=="1" && k31()) {
+            wide_capacity = integer("CLOUDSLLM_FI_WIDE_CAP",16384,4096,16384);
+            if (wide_capacity!=4096 && wide_capacity!=8192 && wide_capacity!=16384)
+                throw std::runtime_error("CLOUDSLLM_FI_WIDE_CAP expects 4096, 8192 or 16384");
+        }
+        // The provider's temporary storage is shared by all layers and calls.
+        const int default_mib=wide_capacity==16384 ? 5120 : wide_capacity==8192 ? 3072 : 2048;
+        arena_mib = integer("CLOUDSLLM_FI_ARENA_MIB",default_mib,128,8192);
         if (std::getenv("CLOUDSLLM_FI_TACTICS")) {
             std::ifstream input(required("CLOUDSLLM_FI_TACTICS"));
             std::string tag;
@@ -68,7 +75,8 @@ struct Settings {
                 throw std::runtime_error("Cannot read matching FI tactic profile");
             while (input >> std::ws && !input.eof()) {
                 int n, tile, tactic;
-                if (!(input >> n >> tile >> tactic) || n < 1 || n > capacity ||
+                if (!(input >> n >> tile >> tactic) || n < 1 ||
+                    (n > capacity && !((n==4096 || n==8192 || n==16384) && n<=wide_capacity)) ||
                     tile < 1 || tactic < 0 || !tactics.emplace(n,std::pair{tile,tactic}).second)
                     throw std::runtime_error("Malformed FI tactic row");
             }

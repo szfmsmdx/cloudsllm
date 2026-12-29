@@ -1,5 +1,6 @@
 #include "cloudsllm/experts.hpp"
 #include "cloudsllm/gate_rows.hpp"
+#include "router3.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/moe.cuh"
 #include "cloudsllm/weights.hpp"
@@ -32,6 +33,91 @@ static_assert(local % chunk == 0);
 
 void check(cudaError_t status) {
     TORCH_CHECK(status == cudaSuccess, "MoE: ", cudaGetErrorString(status));
+}
+
+// Read on the eligible calls only, so a paired replay can switch back to
+// the exact same rows4 control without reloading the checkpoint.
+int router3_mode() {
+    const auto* v = std::getenv("CLOUDSLLM_ROUTER3");
+    if (!v || !*v || !std::strcmp(v,"0")) return 0;
+    if (!std::strcmp(v,"1")) return 1;
+    if (!std::strcmp(v,"2")) return 2;
+    TORCH_CHECK(false, "CLOUDSLLM_ROUTER3 expects 0, 1, or 2");
+}
+
+struct Routes {
+    at::Tensor ids, weights;
+};
+
+Routes reference_routes(const at::Tensor& scores, const at::Tensor& bias) {
+    // Bias affects expert selection, not the uncorrected routing weights.
+    auto ids = std::get<1>((scores + bias).topk(moe::topk, -1, true, true));
+    auto mixing = scores.gather(1, ids);
+    mixing.div_(mixing.sum(1, true));
+    return {ids, mixing};
+}
+
+Routes gather_routes(const Parallel& group, const Routes& local_routes, int64_t tokens) {
+    // Expert IDs 0..895 are exact in FP32. Rows4 gathers two copies,
+    // rows8 gathers one. In both cases the first T rows are in token order.
+    auto routes = at::cat({local_routes.ids.to(at::kFloat), local_routes.weights}, 1);
+    auto all = group.gather(routes).view({-1, 2*moe::topk}).narrow(0, 0, tokens);
+    return {all.narrow(1, 0, moe::topk).to(at::kLong).contiguous(),
+            all.narrow(1, moe::topk, moe::topk).contiguous()};
+}
+
+// Diagnose only: compare the two accumulation orders at exactly the same
+// rows. Report expert-set differences separately from changes in rank order.
+void audit_gate4(const Parallel& group,const at::Tensor& x,const at::Tensor& gate,
+                 const at::Tensor& bias,const Routes& got) {
+    auto scores=at::mm(x.to(at::kFloat),gate.t()).sigmoid_();
+    auto ref=reference_routes(scores,bias);
+    auto dense=[&](const Routes& r) {
+        return at::zeros_like(scores).scatter_(1,r.ids,r.weights);
+    };
+    const auto diff=(dense(ref)-dense(got)).abs().sum(1);
+    auto err=at::stack({got.ids.ne(ref.ids).sum().to(at::kFloat),
+                        std::get<0>(got.ids.sort(-1)).ne(std::get<0>(ref.ids.sort(-1))).any(1).sum().to(at::kFloat),
+                        diff.sum(),diff.max(),at::isfinite(diff).logical_not().sum().to(at::kFloat)});
+    auto all=group.gather(err).view({8,5}).cpu().contiguous();
+    struct Acc { int layers=0; double order=0,sets=0,l1=0; float peak=0; };
+    static thread_local Acc totals[2];
+    auto& a=totals[x.size(0)==2048];
+    auto ptr=all.const_data_ptr<float>();
+    for(int r=0;r<8;r++,ptr+=5) {
+        TORCH_CHECK(!ptr[4],"nonfinite gate4");
+        a.order+=ptr[0]; a.sets+=ptr[1]; a.l1+=ptr[2]; a.peak=std::max(a.peak,ptr[3]);
+    }
+    if(++a.layers%92==0 && !group.rank()) {
+        auto rows=a.layers*8*x.size(0);
+        std::cerr<<"[gate4] T="<<x.size(0)*8<<" rows="<<rows<<" changed_order_ids="<<a.order
+                 <<" changed_sets="<<a.sets<<" mean_l1="<<a.l1/rows<<" peak_l1="<<a.peak<<"\n";
+    }
+}
+
+// Diagnostic only. Compare the routes immediately before applying the EP
+// offset, including the actual FP32 projection and both collective layouts.
+void audit_router3(const Parallel& group, int mode, const at::Tensor& x,
+                   const at::Tensor& gate, const at::Tensor& bias, const Routes& actual) {
+    const auto [start,count] = GateRows::configured().slice(x.size(0), group.rank());
+    auto input = x.narrow(0, start, count).to(at::kFloat);
+    auto scores = at::mm(input, gate.t()).sigmoid_();
+    auto wanted = reference_routes(scores,bias);
+    if (count!=x.size(0)) wanted=gather_routes(group,wanted,x.size(0));
+    auto errors = at::stack({actual.ids.ne(wanted.ids).sum(),
+                             actual.weights.view(at::kInt).ne(wanted.weights.view(at::kInt)).sum(),
+                             at::isfinite(actual.weights).logical_not().sum()});
+    // Fail every rank together, rather than leaving a peer in a collective.
+    auto total = group.gather(errors).sum(0, false).cpu().contiguous();
+    const auto* p = total.const_data_ptr<int64_t>();
+    TORCH_CHECK(!p[0] && !p[1] && !p[2], "ROUTER3 audit failed: mode=", mode,
+        " tokens=", x.size(0), " id_mismatch=", p[0], " weight_mismatch=", p[1],
+        " nonfinite=", p[2]);
+    static thread_local unsigned counts[3][4]{};
+    auto& n = counts[mode][x.size(0)==2048 ? 0 : x.size(0)==4096 ? 1 : x.size(0)==8192 ? 2 : 3];
+    if (++n % 92 == 0 && !group.rank())
+        std::cerr << "ROUTER3 audit mode=" << mode << " tokens=" << x.size(0)
+                  << " layers=" << n << " exact=1\n";
 }
 
 struct Transfer {
@@ -184,51 +270,95 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
 
 #ifdef CLOUDSLLM_USE_FLASHINFER
 bool Experts::fp32_latent() const { return fi_ && fi_->fp32_latent(); }
+at::Tensor Experts::forward_fp32(const Parallel& group, const at::Tensor& normed,
+                                 const at::Tensor& projection, bool wide4,
+                                 const at::Tensor& routed_slot) const {
+    TORCH_CHECK(fp32_latent(),"FP32 latent requires FI front mode");
+    if (wide4) {
+        auto [latent,scales]=fi_->project4(group,normed,projection,routed_slot);
+        return forward(group,normed,latent,true,routed_slot,scales);
+    }
+    return forward(group,normed,at::mm(normed,projection.t(),at::kFloat),false,routed_slot);
+}
 #endif
 
-at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent) const {
+at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent,
+                            bool wide4, const at::Tensor& routed_slot, const at::Tensor& mx_scales) const {
     auto dtype = at::kBFloat16;
     int step = layout_==Layout::prefill ? moe::PrefillRoutingPlan::capacity : tile;
 #ifdef CLOUDSLLM_USE_FLASHINFER
     if (fp32_latent()) dtype = at::kFloat;
-    if (fi_) step = fi_->capacity();
+    if (fi_) step = fi_->capacity(wide4);
 #endif
     TORCH_CHECK(normed.dim() == 2 && latent.dim() == 2 && normed.size(0) > 0 &&
                 normed.size(0) == latent.size(0) && normed.size(1) == width &&
                 latent.size(1) == moe::hidden && normed.scalar_type() == at::kBFloat16 &&
-                latent.scalar_type() == dtype &&
+                (!mx_scales.defined() || (wide4 && dtype==at::kFloat)) &&
+                latent.scalar_type() == (mx_scales.defined()?at::kByte:dtype) &&
                 normed.device() == gate_.device() && latent.device() == gate_.device(),
                 "Invalid Kimi router or latent input shape, device or precision");
     const auto stream = c10::cuda::getCurrentCUDAStream();
     TORCH_CHECK(stream.device_index() == gate_.get_device(), "Wrong device for routed experts");
     const auto tokens = normed.size(0);
+    TORCH_CHECK(!wide4 || tokens==8192 || tokens==16384, "Unexpected WIDE4 row count");
     const auto capacity = std::min<int64_t>(step, tokens);
     timing::mark(timing::Stage::projection);
     at::NoTF32Guard exact_router;
-    auto [start, count] = GateRows::configured().slice(tokens, group.rank());
-    auto input = count == tokens ? normed : normed.narrow(0, start, count);
-    auto scores = at::mm(input.to(at::kFloat), gate_.t()).sigmoid_();
-    timing::mark(timing::Stage::router);
-    // Bias affects the top-k selection only. Normalize over all 16 global IDs
-    // before suppressing experts that belong to the other EP group.
-    auto ids = std::get<1>((scores + bias_).topk(moe::topk, -1, true, true));
-    auto mixing = scores.gather(1, ids);
-    mixing.div_(mixing.sum(1, true));
-    if (count != tokens) {
-        // Expert IDs 0..895 are exact in FP32. One collective transports
-        // both ID and weight rows. Ranks 4..7 mirror ranks 0..3.
-        auto routes = at::cat({ids.to(at::kFloat), mixing}, 1);
-        auto all = group.gather(routes).view({-1, 2*moe::topk}).narrow(0, 0, tokens);
-        ids = all.narrow(1, 0, moe::topk).to(at::kLong).contiguous();
-        mixing = all.narrow(1, moe::topk, moe::topk).contiguous();
+    const auto gate = GateRows::configured();
+    auto [start, count] = gate.slice(tokens, group.rank());
+    // Extend only the configured large-prefill policy. With tensor gating
+    // disabled the original full FP32 projection and ATen top-k stay intact.
+    if (wide4 && (gate.code() & 2)) {
+        count = tokens / GateRows::parts;
+        start = (group.rank() % GateRows::parts) * count;
     }
+    const int mode = count != tokens ? router3_mode() : 0;
+    if (mode == 2 && (tokens == 4096 || wide4)) {
+        count = tokens / GateRows::ranks;
+        start = group.rank() * count;
+    }
+    auto input = count == tokens ? normed : normed.narrow(0, start, count);
+    const auto* tensor_gate=wide4 && mode==2 ? std::getenv("CLOUDSLLM_GATE4") : nullptr;
+    const bool tc=tensor_gate && !std::strcmp(tensor_gate,"1");
+    // Both operands originated as BF16. The FP32 output goes straight to
+    // sigmoid + biased selection. No BF16 rounding of the routing logits.
+    auto scores = tc ? at::mm(input, gate_.to(at::kBFloat16).t(), at::kFloat)
+                     : at::mm(input.to(at::kFloat), gate_.t());
+    if (!mode) scores.sigmoid_();
+    timing::mark(timing::Stage::router);
+    Routes routes;
+    if (mode) {
+        routes.ids = at::empty({count,moe::topk}, scores.options().dtype(at::kLong));
+        routes.weights = at::empty({count,moe::topk}, scores.options());
+        check(cloudsllm_router3(count, scores.const_data_ptr<float>(), bias_.const_data_ptr<float>(),
+            routes.weights.data_ptr<float>(), routes.ids.data_ptr<int64_t>(), stream.stream()));
+    } else routes = reference_routes(scores,bias_);
+    if(tc) {
+        auto audit=std::getenv("CLOUDSLLM_GATE4_AUDIT");
+        if(audit && !std::strcmp(audit,"1")) audit_gate4(group,input,gate_,bias_,routes);
+    }
+    if (count != tokens) routes = gather_routes(group, routes, tokens);
+    if (mode) {
+        static thread_local unsigned seen = 0;
+        const unsigned shape = tokens==2048 ? 0 : tokens==4096 ? 1 : tokens==8192 ? 2 : 3;
+        const unsigned bit = 1u << (4*mode + shape);
+        if (!(seen & bit) && !group.rank()) {
+            seen |= bit;
+            std::cerr << "ROUTER3 hit mode=" << mode << " tokens=" << tokens
+                      << " local=" << count << "\n";
+        }
+        const auto* audit = std::getenv("CLOUDSLLM_ROUTER3_AUDIT");
+        if (audit && !std::strcmp(audit,"1"))
+            audit_router3(group, mode, normed, gate_, bias_, routes);
+    }
+    auto& [ids,mixing] = routes;
     if (timing::active) timing::sample_routes(ids,count==tokens?0:int(count));
     if (profile_layer_) profile_routes(profile_layer_, ids,step);
 #ifdef CLOUDSLLM_USE_FLASHINFER
     if (fi_) {
         // The FI launcher applies the EP offset. Feed all normalized global routes.
         timing::mark(timing::Stage::router);
-        return fi_->run(packed_,scales_,latent,ids,mixing);
+        return fi_->run(packed_,scales_,latent,ids,mixing,wide4,routed_slot,mx_scales);
     }
 #endif
     ids = at::where((ids >= first_) & (ids < first_ + local), ids - first_, -1).to(at::kInt);

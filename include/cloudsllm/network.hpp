@@ -19,6 +19,14 @@ public:
     void broadcast(at::Tensor x) const;
     at::Tensor exchange(const at::Tensor& x) const;
     at::Tensor gather(const at::Tensor& x) const;
+    // A shared 84 or 336 MiB staging area used sequentially by DSA and FFN.
+    // Callers issuing remote writes fence before first write, after publication,
+    // and after consuming results. The FFN output has its own 56 or 224 MiB.
+    void attach_tail3(at::Tensor buffer, std::uint64_t multicast);
+    void* stage3() const;
+    void* multicast3() const;
+    void fence3() const;
+    const at::Tensor& storage3() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

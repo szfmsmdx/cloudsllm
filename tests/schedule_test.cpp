@@ -6,6 +6,7 @@
 int main() {
     using namespace cloudsllm::schedule;
     assert(gap(0,48,4)==0 && gap(1,48,4)==1 && gap(12,48,4)==2 && gap(47,48,4)==4);
+    assert(gap(0,48,4,true)==0 && gap(1,48,4,true)==4 && gap(3,48,2,true)==2);
     std::array<Pending,4> same;
     same.fill({0,4085});
     auto a=make_plan(same,2048,4);
@@ -24,6 +25,36 @@ int main() {
     assert(row_limit(262144,long_prefill("0"))==4096);
     assert(row_limit(524288,medium)==2048 && row_limit(524289,medium)==1024);
     assert(row_limit(524288,large)==4096 && row_limit(1048576,large)==2048);
+    {
+        std::array<Pending,1> single{{{327680,360449}}};
+        assert(make_plan(single,16384,4,large).steps==4096);
+        assert(make_plan(single,16384,4,large,true).steps==16384);
+        assert(make_plan(single,8192,4,large,true).steps==8192);
+        assert(make_plan(single,16384,4,medium,true).steps==2048);
+        assert(make_plan(same,16384,4,large,true).steps==1024);
+        single.front()={516096,530000};
+        assert(make_plan(single,16384,4,large,true).steps==8192);
+        single.front()={524288,550000};
+        assert(make_plan(single,16384,4,large,true).steps==2048);
+        single.front()={4096,12288};
+        assert(make_plan(single,16384,4,large,true).steps==4096);
+        single.front()={12032,12288};
+        auto tail=make_plan(single,16384,4,large,true);
+        assert(tail.final && tail.steps==256);
+        // Every body piece covers new tokens and ends at a reusable page.
+        for (int limit : {8192,16384}) {
+            single.front()={0,327784};
+            int chunks=0;
+            while (!single.front().tail()) {
+                auto plan=make_plan(single,limit,4,large,true);
+                assert(!plan.final && plan.steps==limit);
+                single.front().start+=plan.steps;
+                ++chunks;
+            }
+            assert(chunks==327680/limit);
+            assert(make_plan(single,limit,4,large,true).steps==104);
+        }
+    }
     assert(can_admit(true,false,false,true) && !can_admit(false,false,false,false));
     assert(can_admit(false,true,false,false) && !can_admit(false,true,true,false));
     assert(!can_admit(false,true,false,true));

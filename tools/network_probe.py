@@ -16,11 +16,33 @@ def rendezvous():
     if int(os.environ["WORLD_SIZE"]) != 8 or int(os.environ["RANK"]) != rank:
         raise ValueError("Expected 8 local torchrun ranks")
     torch.cuda.set_device(rank)
+    if os.getenv("CLOUDSLLM_KDA3") == "2":
+        if __package__:
+            from . import kda_init3
+        else:
+            import kda_init3
+        kda_init3.initialize(C.__file__)
     dist.init_process_group("gloo")
     # Use CPU rendezvous only. All model communication goes through the native group.
     key = torch.tensor(list(C.unique_id()), dtype=torch.uint8) if not rank else torch.empty(128, dtype=torch.uint8)
     dist.broadcast(key, src=0)
-    return C.Parallel(bytes(key.tolist()), rank), rank
+    group = C.Parallel(bytes(key.tolist()), rank)
+    if os.getenv("CLOUDSLLM_TAIL3") == "1" or os.getenv("CLOUDSLLM_INDEX3") == "1":
+        from torch._C._distributed_c10d import _SymmetricMemory
+        # Set up the NVLS alias once, outside graph capture. All kernels and
+        # runtime barriers are native; no c10d collectives on the model path.
+        device = torch.device("cuda", rank)
+        data_mib = 560 if os.getenv("CLOUDSLLM_WIDE4") == "1" else 140
+        sym = _SymmetricMemory.empty_strided_p2p(
+            ((data_mib+2) << 19,), [1], torch.bfloat16, device, dist.group.WORLD.group_name)
+        handle = _SymmetricMemory.rendezvous(sym)
+        if not handle or not handle.multicast_ptr or handle.world_size != 8:
+            raise RuntimeError("TP8 requires NVLS multicast support")
+        sym[data_mib << 19:].zero_()
+        torch.cuda.synchronize()
+        dist.barrier()
+        group.attach_tail3(sym, handle.multicast_ptr, handle)
+    return group, rank
 
 
 def report(rank, name, **kwargs):

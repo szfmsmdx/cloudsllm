@@ -17,6 +17,8 @@ static void reject() {
 }
 int main(int argc,char** argv) {
     assert(argc==2);
+    unsetenv("CLOUDSLLM_WIDE4");
+    put("WIDE_CAP",nullptr);
     for (auto key : {"LIB","PACKAGE","PRECISION","ROUTE","REDUCTION","PDL","CAP","ARENA_MIB","TACTICS"})
         put(key,nullptr);
     const auto cwd=std::filesystem::current_path();
@@ -69,4 +71,18 @@ int main(int argc,char** argv) {
     Settings reference;
     assert(reference.activation()==2 && reference.routing(64)==2 && reference.routing(65)==1);
     assert(reference.finalize(73)==1 && reference.finalize(74)==0 && reference.finalize(2048)==0);
+    assert(!reference.wide_capacity && reference.capacity==4096);
+    put("ARENA_MIB",nullptr);
+    setenv("CLOUDSLLM_WIDE4","1",1);
+    Settings wide;
+    assert(wide.wide_capacity==16384 && wide.capacity==4096 && wide.arena_mib==5120);
+    assert(wide.routing(16384)==1 && !wide.finalize(16384));
+    put("WIDE_CAP","8192");
+    assert(Settings().wide_capacity==8192 && Settings().arena_mib==3072);
+    put("WIDE_CAP","4096");
+    assert(Settings().wide_capacity==4096 && Settings().arena_mib==2048);
+    put("WIDE_CAP","12288");
+    reject();
+    unsetenv("CLOUDSLLM_WIDE4");
+    assert(Settings().wide_capacity==0);
 }

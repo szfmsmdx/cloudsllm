@@ -1,4 +1,6 @@
 #include "cloudsllm/dcp.cuh"
+#include "dcp_local4.cuh"
+#include "mla4.h"
 #include <math_constants.h>
 
 #include <cuda_fp8.h>
@@ -230,6 +232,106 @@ cudaError_t score_tiled(Layout m,const bf* q,const bf* weights,const bf* index,
 cudaError_t gather(Layout map, Peers peers, const int64_t* selected, int count,
                    int first, int n, bf* out, cudaStream_t stream) {
     gather_rows<<<dim3(count,n),64,0,stream>>>(map,peers,selected,count,first,out);
+    return cudaGetLastError();
+}
+} // namespace cloudsllm::dcp
+
+namespace cloudsllm::dcp {
+namespace {
+// An entire 64-token logical page contributes 8 local rows. A CTA copies
+// exactly these 4608 bytes. Never look up any partially padded page unless
+// this owner has a live position on that page.
+constexpr int page_vecs=8*kv_dim/sizeof(uint4);
+static_assert(kv_dim==576 && page_vecs==288);
+
+template<bool Multicast>
+__global__ void publish_rows4(Layout m,const uint4* __restrict__ pages,
+                             uint4* __restrict__ panel) {
+    int page=blockIdx.x;
+    int t=threadIdx.x;
+    int local=page*8+t/(kv_dim/16);
+    uint4 v{};
+    if(local*ranks+m.rank<m.lengths[0]+m.steps) {
+        if(page>=m.columns)__trap();
+        int physical=m.pages[page];
+        if(unsigned(physical)>=unsigned(m.rows/8))__trap();
+        v=pages[size_t(physical)*page_vecs+t];
+    }
+    auto dest=panel+(size_t(m.rank)*(m.local_span/8)+page)*page_vecs+t;
+    if constexpr(Multicast) {
+        asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0],{%1,%2,%3,%4};"
+                     ::"l"(dest),"r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w):"memory");
+        asm volatile("fence.proxy.alias;":::"memory");
+    } else *dest=v;
+}
+
+// Four selected rows per 288-thread CTA. Each lane expands eight FP8 values
+// into one aligned 16-byte BF16 store. Encoded IDs are already panel offsets.
+template<bool Check>
+__global__ void local_rows4(Layout m,const uint2* __restrict__ panel,
+                            const int64_t* __restrict__ ids,int count,int first,
+                            uint4* __restrict__ output,const uint4* reference,int* error) {
+    constexpr int packets=kv_dim/sizeof(uint2);
+    int idx=blockIdx.x*4+threadIdx.x/packets;
+    int v=threadIdx.x%packets;
+    int row=blockIdx.y;
+    int slot=row*count+idx;
+    int64_t encoded=ids[slot];
+    uint2 data{};
+    if(encoded!=-1) {
+        if(uint64_t(encoded)>=uint64_t(m.local_span)*ranks)__trap();
+        int id=int(encoded);
+        if(!v) {
+            int owner=id/m.local_span, local=id-owner*m.local_span;
+            if(local*ranks+owner>m.lengths[0]+first+row)__trap();
+        }
+        data=panel[id*packets+v];
+    }
+    auto bytes=reinterpret_cast<const __nv_fp8x2_e4m3*>(&data);
+    uint4 packed;
+    auto y=reinterpret_cast<__nv_bfloat162*>(&packed);
+    #pragma unroll
+    for(int i=0;i<4;i++) y[i]=__float22bfloat162_rn(static_cast<float2>(bytes[i]));
+    size_t offset=size_t(slot)*packets+v;
+    output[offset]=packed;
+    if constexpr(Check) {
+        uint4 gold=reference[offset];
+        if((gold.x^packed.x)|(gold.y^packed.y)|(gold.z^packed.z)|(gold.w^packed.w))
+            atomicExch(error,1);
+    }
+}
+
+inline bool local4_shape(Layout m) {
+    return m.batch==1 && (m.steps==8192 || m.steps==16384 ||
+           ((m.steps==2048 || m.steps==4096) && !(m.local_span%128) &&
+            Mla4::small(m.steps/ranks))) && m.lengths &&
+           m.local_span%8==0 && m.local_span>=m.steps/ranks && m.local_span<=65536 &&
+           unsigned(m.rank)<ranks;
+}
+} // namespace
+
+extern "C" cudaError_t dcp4_publish(Layout m,const uint8_t* pages,uint8_t* panel,
+                                     size_t capacity,int multicast,cudaStream_t stream) {
+    if(!local4_shape(m) || !m.pages || !pages || !panel || m.columns<=0 || m.rows<=0 ||
+       capacity<size_t(ranks)*m.local_span*kv_dim || m.rows%8 ||
+       ((uintptr_t(panel)|uintptr_t(pages))&15))return cudaErrorInvalidValue;
+    auto fn=multicast?publish_rows4<true>:publish_rows4<false>;
+    fn<<<m.local_span/8,page_vecs,0,stream>>>(m,reinterpret_cast<const uint4*>(pages),
+                                             reinterpret_cast<uint4*>(panel));
+    return cudaGetLastError();
+}
+
+extern "C" cudaError_t dcp4_gather(Layout m,const uint8_t* panel,const int64_t* ids,
+                                   int count,int first,int n,bf* out,
+                                   const bf* reference,int* error,cudaStream_t stream) {
+    if(!local4_shape(m) || !panel || !ids || !out || count!=top_k ||
+       n<=0 || n>m.steps/ranks || first<0 || first>m.steps-n ||
+       (reference!=nullptr)!=(error!=nullptr) ||
+       ((uintptr_t(panel)|uintptr_t(out)|uintptr_t(reference))&15))
+        return cudaErrorInvalidValue;
+    auto fn=reference?local_rows4<true>:local_rows4<false>;
+    fn<<<dim3(count/4,n),4*(kv_dim/8),0,stream>>>(m,reinterpret_cast<const uint2*>(panel),
+        ids,count,first,reinterpret_cast<uint4*>(out),reinterpret_cast<const uint4*>(reference),error);
     return cudaGetLastError();
 }
 } // namespace cloudsllm::dcp

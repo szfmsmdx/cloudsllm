@@ -1,6 +1,9 @@
 #include "cloudsllm/select.cuh"
+#include "index3.cuh"
 #include <cub/block/block_scan.cuh>
 #include <math_constants.h>
+#include <cuda_fp16.h>
+#include <type_traits>
 
 namespace cloudsllm::dcp {
 namespace {
@@ -216,7 +219,61 @@ cudaError_t select_pass(const float* all,int span,dim3 grid,Scratch tmp,cudaStre
     refine<Shift,Bits><<<grid.y,512,0,stream>>>(tmp);
     return cudaGetLastError();
 }
+
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+#include "select_shortlist.cuh"
+#include "index3_pick.cuh"
+#include "index4_pick.cuh"
+#endif
 } // namespace
+
+extern "C" bool index4_available() {
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+    return true;
+#else
+    return false;
+#endif
+}
+
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+extern "C" cudaError_t index4_select(Layout m,const float* scores,int64_t* ids,
+                                     void* work,size_t bytes,cudaStream_t stream) {
+    int n=m.steps/ranks, span=m.local_span;
+    if (!index3_panel(m) || !scores || !ids || !work || bytes<index3_scratch*n)
+        return cudaErrorInvalidValue;
+    auto cursor=static_cast<Cursor*>(work);
+    Scratch s{cursor,reinterpret_cast<int*>(cursor+n),nullptr,nullptr,m};
+    return adaptive::select(scores,ids,s,n,stream);
+}
+#else
+extern "C" cudaError_t index4_select(Layout,const float*,int64_t*,void*,size_t,cudaStream_t) {
+    return cudaErrorNotSupported;
+}
+#endif
+
+extern "C" cudaError_t index3_select(Layout m,const float* scores,int64_t* ids,
+                                     void* work,size_t bytes,cudaStream_t stream) {
+    int n=m.steps/ranks, span=m.local_span;
+    if (m.batch!=1 || !index3_steps(m.steps) || !m.lengths ||
+        (m.steps>4096 && !index3_panel(m)) ||
+        m.rank<0 || m.rank>=ranks || !scores || !ids || !work)
+        return cudaErrorInvalidValue;
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+    // These subranges each admit Parts contiguous 4096-key tiles per
+    // owner, with the final tile taking up to 512 extra keys.
+    if (bytes>=index3_scratch*n) {
+        auto cursor=static_cast<Cursor*>(work);
+        Scratch s{cursor,reinterpret_cast<int*>(cursor+n),nullptr,nullptr,m};
+        if (span>=4096 && span<=4608)
+            return segmented::select<1>(scores,ids,s,n,stream);
+        if (span>=16384 && span<=16896)
+            return segmented::select<4>(scores,ids,s,n,stream);
+        if (span>=40960 && span<=41472)
+            return segmented::select<10>(scores,ids,s,n,stream);
+    }
+#endif
+    return cloudsllm_select_rows(m,scores,n,ids,work,bytes,stream);
+}
 
 cudaError_t enumerate(Layout m,int first,int n,int count,int64_t* ids,cudaStream_t stream) {
     enumerate_keys<<<dim3((count+255)/256,n),256,0,stream>>>(m,first,count,ids);
@@ -258,6 +315,13 @@ extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int
     auto prefix=reinterpret_cast<Pair*>(hist+bins*n);
     Scratch tmp{cursor,hist,prefix,reinterpret_cast<unsigned*>(prefix+tiles*n),m};
     dim3 grid(tiles,n);
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+    // Strictly a prefill specialization. Reuse the stock mask space, including
+    // the per-tile ranges, without changing the public workspace contract.
+    if (m.lengths && m.batch==1 && (m.steps==2048 || m.steps==4096) &&
+        span>=40960 && shortlist::fits(tiles))
+        return shortlist::select(all,out,tmp,grid,stream);
+#endif
     auto err=select_pass<21,11>(all,span,grid,tmp,stream);
     if (err!=cudaSuccess) return err;
     err=select_pass<10,11>(all,span,grid,tmp,stream);
