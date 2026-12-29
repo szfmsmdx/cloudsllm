@@ -13,4 +13,10 @@ using bf = __nv_bfloat16;
 // Saved, if supplied, is a separate local [rows/8,7168] contiguous shard.
 cudaError_t sum(bf* base, bf* multicast, int rows, int rank, int blocks,
                 const bf* prefix, bf* saved, cudaStream_t stream);
+
+// Same fixed gates as sum. Only the input offset advances. The complete
+// sequence of tiles must run on one ordered stream on all eight ranks.
+inline constexpr int tile_rows=4096;
+cudaError_t sum_tile(bf* base, bf* multicast, int total, int first, int rank,
+                     cudaStream_t stream);
 } // namespace cloudsllm::reduce4

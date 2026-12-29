@@ -2,6 +2,7 @@
 
 #include <ATen/core/Tensor.h>
 #ifdef CLOUDSLLM_USE_FLASHINFER
+#include "cloudsllm/front6.hpp"
 #include <memory>
 #endif
 
@@ -23,7 +24,7 @@ struct Experts {
     bool fp32_latent() const;
     at::Tensor forward_fp32(const Parallel& group, const at::Tensor& normed,
                             const at::Tensor& projection, bool wide4=false,
-                            const at::Tensor& routed_slot={}) const;
+                            const at::Tensor& routed_slot={}, front6::Lane lane={}) const;
 #endif
     // Local FP32 [T,3584], except that a wide K31 FI call may finalize
     // directly to the caller's BF16 [T,3584] NVLS slot and return its view.
@@ -38,6 +39,8 @@ private:
     int profile_layer_ = 0;
 #ifdef CLOUDSLLM_USE_FLASHINFER
     std::shared_ptr<fi::Runtime> fi_;
+    at::Tensor forward6(const Parallel&,const at::Tensor& normed,const at::Tensor& projection,
+                        const at::Tensor& routed_slot,front6::Lane lane) const;
 #endif
     at::Tensor gate_, bias_, packed_, scales_;
 };

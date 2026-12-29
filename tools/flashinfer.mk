@@ -13,11 +13,12 @@ LINK += -ldl
 
 # Keep TVM and the optional provider out of the extension's link dependencies.
 # The two adapters load dynamically on explicit runtime selection.
-$(OUT)/_cloudsllm.so: $(OUT)/fi_native.o | $(OUT)/bridge.so $(OUT)/adapt.so
+$(OUT)/_cloudsllm.so: $(OUT)/fi_native.o $(OUT)/front6.o | $(OUT)/bridge.so $(OUT)/adapt.so
+$(OUT)/front6.o: CUDA_TARGET = -gencode arch=compute_103a,code=sm_103a
 $(OUT)/fi_native.o: $(FI_SRC)/fi_native.cpp
 	@mkdir -p $(OUT)
 	$(CXX) $(HOST) -MMD -MP -c $< -o $@
--include $(OUT)/fi_native.d
+-include $(OUT)/fi_native.d $(OUT)/front6.d
 
 $(OUT)/bridge.so: $(FI_SRC)/bridge.cpp $(FI_SRC)/bridge.h
 	@mkdir -p $(OUT)

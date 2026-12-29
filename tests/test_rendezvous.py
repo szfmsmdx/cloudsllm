@@ -61,8 +61,9 @@ class RendezvousTest(unittest.TestCase):
                 group.reset_mock()
 
     def test_disagree_before_native_init(self):
-        for key in ("INDEX3_NCCL", "TAIL3", "PEER_MIB", "WIDE4", "SHARED5", "SCORE5",
-                    "SCORE5_AUDIT", "ROUTER3_AUDIT", "LATENT4_IMPL"):
+        for key in ("INDEX3_NCCL", "TAIL3", "PEER_MIB", "WIDE4", "SHARED5", "PIPE6", "SCORE5",
+                    "SCORE5_AUDIT", "ROUTER3_AUDIT", "LATENT4_IMPL",
+                    "FRONT6", "FRONT6_AUDIT", "FI_BASELINE6"):
             self.mismatch = {key: "1"}
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "CLOUDSLLM_" + key):
                 self.start()

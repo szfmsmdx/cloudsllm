@@ -103,4 +103,18 @@ cudaError_t sum(bf* base, bf* multicast, int rows, int rank, int blocks,
     else pull<false,false><<<blocks,threads,0,stream>>>(gate,ptr,nullptr,nullptr,n);
     return cudaGetLastError();
 }
+
+cudaError_t sum_tile(bf* base, bf* multicast, int total, int first, int rank,
+                     cudaStream_t stream) {
+    constexpr int blocks=7, n=tile_rows*width/(8*8);
+    static_assert(n%(blocks*threads*unroll)==0);
+    if (!base || !multicast || unsigned(rank)>=8 ||
+        ((std::uintptr_t(base)|std::uintptr_t(multicast))&15) ||
+        (total!=8192 && total!=16384) || first<0 || first>total-tile_rows || first%tile_rows)
+        return cudaErrorInvalidValue;
+    Gate gate{reinterpret_cast<U*>(base+flag_bytes/2),reinterpret_cast<U*>(multicast+flag_bytes/2)};
+    V* ptr=reinterpret_cast<V*>(multicast+first*width)+rank*n;
+    pull<false,false><<<blocks,threads,0,stream>>>(gate,ptr,nullptr,nullptr,n);
+    return cudaGetLastError();
+}
 } // namespace cloudsllm::reduce4

@@ -161,7 +161,8 @@ struct Listener::Impl {
                 auto client = std::make_shared<Client>(c.fd,std::move(request),start);
                 c.fd=-1;
                 queue.emplace_back(std::move(client));
-                ++stats->arrivals;
+                queue.back()->sequence=++stats->arrivals;
+                queue.back()->enqueued=Clock::now();
                 ++stats->queued;
                 ready.notify_one();
             } catch (const std::exception&) {

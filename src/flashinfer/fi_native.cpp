@@ -204,6 +204,9 @@ struct Runtime::State {
             a.out=direct ? result.data_ptr<at::BFloat16>()+t*H : scratch_y.data_ptr();
             a.tokens=int(std::min<int64_t>(tokens-t,cap));
             auto tactic=cfg.tactics.find(a.tokens);
+            // Eager A/B only. Captured graphs retain the tactic used at capture.
+            if (tactic!=cfg.tactics.end() && enabled4("CLOUDSLLM_FI_BASELINE6"))
+                tactic=cfg.tactics.end();
             if (cfg.k31() && (cfg.routing(a.tokens)!=a.route || cfg.finalize(a.tokens)!=a.deferred))
                 tactic=cfg.tactics.end();
             a.tile=tactic==cfg.tactics.end() ? -1 : tactic->second.first;

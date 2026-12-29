@@ -90,6 +90,52 @@ int main() {
     assert(can_admit(true,false,false,true) && !can_admit(false,false,false,false));
     assert(can_admit(false,true,false,false) && !can_admit(false,true,true,false));
     assert(!can_admit(false,true,false,true));
+    {
+        LastCall late;
+        assert(late.available(16384,1,4,10,48));
+        assert(late.available(16384,2,4,3,48));
+        assert(!late.available(16384,3,4,3,48)); // body plus three is full
+        assert(!late.available(16384,1,2,3,48));
+        assert(!late.available(16384,0,4,3,48));
+        assert(!late.available(16384,1,4,11,48)); // would hit decoder limit
+        assert(!late.available(8192,1,4,1,48));
+        assert(!late.available(4096,1,4,2,48));
+        assert(!late.short_prompt(0) && !late.short_prompt(257));
+        for (int n: {1,102,107,256}) {
+            assert(late.short_prompt(n));
+            std::array<Pending,2> pair{{{16384,327784},{0,n}}};
+            auto tail=make_plan(pair,16384,4,large);
+            assert(tail.final && tail.rows.size()==1 && tail.rows[0]==1 && tail.steps==n);
+        }
+        // Continuous short arrivals: a single extra FIFO request, one
+        // decode at most and the next body is due even with drain enabled.
+        std::array<Pending,1> body{{{16384,327784}}};
+        for (int chunk=1;chunk<20;++chunk) {
+            auto plan=make_plan(body,16384,4,large,true);
+            assert(late.available(plan.steps,1,4,3,48));
+            late.join();
+            assert(late.joined() && !late.available(16384,1,4,3,48));
+            assert(late.next_gap(4,false)==1);
+            late.decoded();
+            assert(!late.available(16384,1,4,3,48));
+            assert(late.next_gap(4,false)==0);
+            body.front().start+=plan.steps;
+            late.advanced();
+            assert(late.credit());
+            assert(late.next_gap(1,true)==0); // moved before this wide block
+            assert(!late.credit() && late.next_gap(1,true)==1);
+        }
+        assert(body.front().tail() && body.front().remaining()==104);
+        late.join();
+        late.decoded();
+        late.advanced();
+        assert(late.next_gap(1,false)==1); // never skip between wide blocks
+        assert(late.next_gap(1,true)==1); // expired credit cannot be reused
+        late.join();
+        assert(late.next_gap(0,false)==0); // all decoders left
+        late.advanced();
+        assert(!late.credit());
+    }
     // With a continuous stream of one-token arrivals, the oldest body still
     // advances after at most one intervening batch of tails.
     Pending oldest{327680,393217};

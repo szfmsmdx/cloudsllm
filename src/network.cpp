@@ -10,6 +10,7 @@
 #include "cloudsllm/kda_prefill.cuh"
 #include "kda3.hpp"
 #include "reduce4.hpp"
+#include "pipe6.hpp"
 #include <cstdio>
 #include "cloudsllm/ops.cuh"
 #include "cloudsllm/residual3.cuh"
@@ -166,16 +167,21 @@ struct MixNorm {
                 w.get(pre+"_norm.weight").to(at::kFloat)), gamma(w.get(norm+".weight")) {
         TORCH_CHECK(query.numel() == width && gamma.numel() == width);
     }
-    Tensor run(const std::vector<Tensor>& completed, const Tensor& partial,
-               bool fast, Tensor* tap=nullptr, const Tensor* delta=nullptr, Tensor* updated=nullptr) const {
+    ops::Mix inputs(const std::vector<Tensor>& completed,const Tensor& partial,Tensor& out) const {
         ops::Mix a{};
         TORCH_CHECK(completed.size() <= 8 && partial.size(1) == width);
         for (auto& x : completed) a.residual[a.count++] = ptr(x);
         a.residual[a.count++] = ptr(partial);
         a.query = query.data_ptr<float>();
         a.gamma = ptr(gamma);
-        auto out = at::empty_like(partial);
+        out = at::empty_like(partial);
         a.normalized = ptr(out);
+        return a;
+    }
+    Tensor run(const std::vector<Tensor>& completed, const Tensor& partial,
+               bool fast, Tensor* tap=nullptr, const Tensor* delta=nullptr, Tensor* updated=nullptr) const {
+        Tensor out;
+        auto a=inputs(completed,partial,out);
         if (tap) {
             *tap = at::empty_like(partial);
             a.mixed = ptr(*tap);
@@ -191,8 +197,8 @@ struct MixNorm {
     }
 };
 
-// One lane per network. Only the native reduce + RMS runs on this stream;
-// all ATen allocations, GEMMs and FI calls stay on the model stream.
+// One lane per network. FRONT6 joins its MX publisher before FI; SHARED5
+// then reuses the lane for reduce + RMS. ATen and FI stay on the main stream.
 struct Shared5 {
     cudaStream_t side{};
     cudaEvent_t ready{}, done{};
@@ -288,8 +294,13 @@ struct FeedForward {
             return shared;
         }
 #ifdef CLOUDSLLM_USE_FLASHINFER
+        // A non-null lane guarantees that the shared slot is not live yet.
+        // During graph capture lane is null, even after an eager warm-up.
+        front6::Lane publisher{};
+        if(lane && enabled3("CLOUDSLLM_FRONT6"))
+            publisher={lane->side,lane->ready,lane->done};
         auto out = routed->fp32_latent()
-            ? routed->forward_fp32(group,x,reduce_in,wide,routed_slot)
+            ? routed->forward_fp32(group,x,reduce_in,wide,routed_slot,publisher)
             : routed->forward(group,x,project(x,reduce_in),wide,routed_slot);
 #else
         auto out = routed->forward(group,x,project(x,reduce_in),wide,routed_slot);
@@ -521,6 +532,8 @@ struct Network::Impl {
     bool chunked = false;
     unsigned logged3 = 0;
     std::unique_ptr<Shared5> shared5;
+    std::unique_ptr<Pipe6> pipe6;
+    unsigned logged_pipe6 = 0;
     Impl(const Weights& w,std::shared_ptr<Parallel> g,int n)
         : group(std::move(g)), last(w,"model.output_attn_res","model.norm") {
         TORCH_CHECK(n > 0 && n <= 93 && group && group->rank() == w.rank());
@@ -539,11 +552,15 @@ struct Network::Impl {
                     "rows4:4096 or rows4:2048,4096 on all eight ranks");
         if (!w.rank() && gate.code())
             std::cerr << "FP32 router row sharding parts=4 mode=" << gate.code() << "\n";
-        auto wide=at::full({1},int(enabled3("CLOUDSLLM_WIDE4")),head.options().dtype(at::kInt));
-        auto agreed=group->gather(wide).cpu();
+        const int mode=int(enabled3("CLOUDSLLM_WIDE4")) | (int(enabled3("CLOUDSLLM_PIPE6"))<<1) |
+                       (int(enabled3("CLOUDSLLM_SHARED5"))<<2) | (int(enabled3("CLOUDSLLM_FRONT6"))<<3) |
+                       (int(enabled3("CLOUDSLLM_FRONT6_AUDIT"))<<4);
+        auto agreed=group->gather(at::full({1},mode,head.options().dtype(at::kInt))).cpu();
         auto* flags=agreed.const_data_ptr<int>();
+        constexpr std::array names{"WIDE4","PIPE6","SHARED5","FRONT6","FRONT6_AUDIT"};
         for (int i=1;i<tp;++i)
-            TORCH_CHECK(flags[i]==flags[0],"Inconsistent CLOUDSLLM_WIDE4 across ranks");
+            for(size_t j=0;j<names.size();++j)
+                TORCH_CHECK(!((flags[i]^flags[0])&(1<<j)), "Inconsistent CLOUDSLLM_",names[j]," across ranks");
         layers.reserve(n);
         for (int i=0; i<n; ++i) {
             layers.emplace_back(w,i,"model.layers."+std::to_string(i)+".");
@@ -679,9 +696,14 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
     const bool shard_ffn=bulk && enabled3("CLOUDSLLM_TAIL3");
     const bool nvls=wide && shard_ffn && fast_mix && enabled3("CLOUDSLLM_REDUCE4");
     Tensor stage;
+    Pipe6* pipe=nullptr;
     if(nvls) {
         TORCH_CHECK(arena3(*m.group).supports(t));
         stage=m.group->storage3().narrow(0,0,t*width).view({t,width});
+        // The tile count changes the collective sequence. Only switch
+        // between eager forwards, identically on all ranks.
+        if(enabled3("CLOUDSLLM_PIPE6"))
+            C10_CUDA_CHECK(Pipe6::acquire(m.pipe6,stream(),pipe));
     }
     Shared5* lane=nullptr;
 #ifdef CLOUDSLLM_USE_FLASHINFER
@@ -699,7 +721,7 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
         }
     }
 #endif
-    int nsolo=0, nfused=0, ntail=0;
+    int nsolo=0, nfused=0, ntail=0, npiped=0;
     timing::mark(timing::Stage::inputs);
     std::vector<Tensor> blocks, taps;
     for (size_t i=0; i<m.layers.size(); ++i) {
@@ -719,12 +741,13 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
                      : l.sparse->run(normed,positions,span);
         matched::boundary("attn_core_end",attention.size(0));
         timing::mark(l.recurrent?timing::Stage::kda:timing::Stage::attention);
+        const bool piped=pipe && dst.defined();
         if(dst.defined()) {
             TORCH_CHECK(attention.data_ptr()==stage.data_ptr());
-            C10_CUDA_CHECK(reduce4::sum(ptr(stage),static_cast<bf*>(m.group->multicast3()),t,
-                                        m.group->rank(),7,nullptr,nullptr,stream()));
+            if(!piped) C10_CUDA_CHECK(reduce4::sum(ptr(stage),static_cast<bf*>(m.group->multicast3()),
+                                                    t,m.group->rank(),7,nullptr,nullptr,stream()));
         } else m.group->reduce(attention);
-        timing::mark(timing::Stage::reduce);
+        if(!piped) timing::mark(timing::Stage::reduce);
         Tensor post;
         if (i % 12 == 0) {
             blocks.push_back(partial);
@@ -733,9 +756,22 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
             post=l.post.run(blocks,partial,fast_mix);
             nsolo+=fast_mix;
         } else if(fast_mix) {
-            matched::boundary("ffn");
             auto next=at::empty_like(partial);
-            post=l.post.run(blocks,partial,true,nullptr,&attention,&next);
+            if(piped) {
+                auto a=l.post.inputs(blocks,partial,post);
+                // Charge only exposed waits to reduce. The first post tile
+                // opens the FFN boundary; FeedForward::run closes the last mix.
+                auto trace=[](Pipe6::Mark mark) {
+                    timing::mark(mark==Pipe6::Mark::mixed ? timing::Stage::residual : timing::Stage::reduce);
+                    if(mark==Pipe6::Mark::first_ready) matched::boundary("ffn");
+                };
+                C10_CUDA_CHECK(pipe->run(ptr(stage),static_cast<bf*>(m.group->multicast3()),t,
+                                         m.group->rank(),a,ptr(next),stream(),trace));
+                ++npiped;
+            } else {
+                matched::boundary("ffn");
+                post=l.post.run(blocks,partial,true,nullptr,&attention,&next);
+            }
             partial=std::move(next);
             ++nfused;
         } else {
@@ -754,6 +790,13 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
         } else partial.add_(feed);
         matched::boundary("layer_end",i);
         timing::mark(timing::Stage::projection);
+    }
+    if(npiped && !m.group->rank()) {
+        const unsigned bit=t==16384 ? 2u : 1u;
+        if(!(m.logged_pipe6&bit)) {
+            m.logged_pipe6|=bit;
+            std::cerr<<"[pipe6] T="<<t<<" tile="<<reduce4::tile_rows<<" overlapped_layers="<<npiped<<"\n";
+        }
     }
     if(lane && !m.group->rank()) {
         const unsigned bit=t==16384 ? 2u : 1u;

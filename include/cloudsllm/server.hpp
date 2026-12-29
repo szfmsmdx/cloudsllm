@@ -36,6 +36,8 @@ public:
     wire::Request input;
     wire::Output output;
     Clock::time_point arrival;
+    Clock::time_point enqueued{};
+    uint64_t sequence=0;
 private:
     int fd_;
 };

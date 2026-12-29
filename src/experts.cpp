@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -55,6 +56,16 @@ Routes reference_routes(const at::Tensor& scores, const at::Tensor& bias) {
     auto mixing = scores.gather(1, ids);
     mixing.div_(mixing.sum(1, true));
     return {ids, mixing};
+}
+
+Routes fused_routes(const at::Tensor& scores,const at::Tensor& bias,cudaStream_t stream) {
+    const auto count=scores.size(0);
+    Routes routes;
+    routes.ids=at::empty({count,moe::topk},scores.options().dtype(at::kLong));
+    routes.weights=at::empty({count,moe::topk},scores.options());
+    check(cloudsllm_router3(count,scores.const_data_ptr<float>(),bias.const_data_ptr<float>(),
+        routes.weights.data_ptr<float>(),routes.ids.data_ptr<int64_t>(),stream));
+    return routes;
 }
 
 Routes gather_routes(const Parallel& group, const Routes& local_routes, int64_t tokens) {
@@ -270,11 +281,123 @@ Experts::Experts(const Weights& w, int layer) : first_((w.rank() / 4) * local) {
 
 #ifdef CLOUDSLLM_USE_FLASHINFER
 bool Experts::fp32_latent() const { return fi_ && fi_->fp32_latent(); }
+namespace {
+bool enabled6(const char* key) {
+    auto* v=std::getenv(key);
+    return v && !std::strcmp(v,"1");
+}
+bool use_front6() {
+    auto* impl=std::getenv("CLOUDSLLM_LATENT4_IMPL");
+    return enabled6("CLOUDSLLM_LATENT4") && (!impl || !*impl || !std::strcmp(impl,"nvls")) &&
+           (GateRows::configured().code()&2) && router3_mode()==2 && enabled6("CLOUDSLLM_GATE4") &&
+           // These audits explicitly request the original projection or route path.
+           !enabled6("CLOUDSLLM_LATENT4_AUDIT") && !enabled6("CLOUDSLLM_MX3_SHADOW") &&
+           !enabled6("CLOUDSLLM_GATE4_AUDIT") && !enabled6("CLOUDSLLM_ROUTER3_AUDIT");
+}
+} // namespace
+
+at::Tensor Experts::forward6(const Parallel& group,const at::Tensor& x,const at::Tensor& down,
+                             const at::Tensor& slot,front6::Lane lane) const {
+    using front6::Panel;
+    static_assert(Panel::ranks==GateRows::ranks && Panel::hidden==moe::hidden && Panel::topk==moe::topk);
+    const int n=int(x.size(0)),rank=group.rank();
+    const Panel p{n};
+    const auto current=c10::cuda::getCurrentCUDAStream();
+    const auto main=current.stream();
+    TORCH_CHECK(current.device_index()==rank && gate_.get_device()==rank && x.device()==gate_.device() &&
+                x.scalar_type()==at::kBFloat16 && x.sizes()==at::IntArrayRef({n,width}) &&
+                down.device()==x.device() && down.scalar_type()==at::kBFloat16 &&
+                down.sizes()==at::IntArrayRef({moe::hidden,width}), "Invalid FRONT6 projection");
+    TORCH_CHECK(slot.defined() && slot.device()==x.device() && slot.is_contiguous() &&
+                slot.scalar_type()==at::kBFloat16 && slot.sizes()==at::IntArrayRef({n,moe::hidden}) &&
+                slot.data_ptr()==group.stage3() && group.multicast3() && lane.ready && lane.done &&
+                lane.side!=main && p.end()<=p.q()+2*n*width, "Invalid FRONT6 shared slot or lane");
+    auto mc=static_cast<uint8_t*>(group.multicast3());
+    auto bytes=group.storage3().view(at::kByte);
+    auto q=bytes.narrow(0,p.q(),p.scales()-p.q()).view({n,moe::hidden});
+    auto scales=bytes.narrow(0,p.scales(),p.ids()-p.scales()).view({n,moe::hidden/32});
+    auto ids=bytes.narrow(0,p.ids(),p.weights()-p.ids()).view(at::kLong).view({n,moe::topk});
+    auto weights=bytes.narrow(0,p.weights(),p.end()-p.weights()).view(at::kFloat).view({n,moe::topk});
+    const bool audit=enabled6("CLOUDSLLM_FRONT6_AUDIT");
+    auto input=x.narrow(0,rank*p.rows(),p.rows());
+    auto part=at::mm(input,down.t(),at::kFloat);
+    auto router=[&] {
+        at::NoTF32Guard exact;
+        auto scores=at::mm(input,gate_.to(at::kBFloat16).t(),at::kFloat);
+        return fused_routes(scores,bias_,main);
+    };
+
+    // The last attention/mix may still read this storage on another rank.
+    // Only the main stream uses the TP8 rendezvous (slot 24).
+    group.fence3();
+    if(audit) {
+        bytes.narrow(0,p.q(),p.end()-p.q()).fill_(137);
+        group.fence3();
+    }
+    timing::mark(timing::Stage::projection);
+    check(cudaEventRecord(lane.ready,main));
+    check(cudaStreamWaitEvent(lane.side,lane.ready,0));
+    try {
+        check(front6::publish_mx(part.const_data_ptr<float>(),mc,p,rank,lane.side));
+        check(cudaEventRecord(lane.done,lane.side));
+        auto local_routes=router();
+        check(front6::publish_routes(local_routes.ids.const_data_ptr<int64_t>(),
+            local_routes.weights.const_data_ptr<float>(),mc,p,rank,main));
+        check(cudaStreamWaitEvent(main,lane.done,0));
+    } catch (...) {
+        // Keep part alive through the side stream even on a host failure.
+        (void)cudaStreamSynchronize(lane.side);
+        throw;
+    }
+    group.fence3();  // Both panels are now local. No remote reads during FI.
+    if(timing::active) timing::sample_routes(ids.clone(),p.rows()); // SHARED5 overwrites ids.
+    timing::mark(timing::Stage::router);
+
+    at::Tensor expected;
+    if(audit) {
+        // Legacy NVLS projects into the routed prefix and copies out; neither
+        // it nor FI's direct BF16 destination overlaps the borrowed panel.
+        auto [ref_q,ref_s]=fi_->project4(group,x,down,slot);
+        auto ref=gather_routes(group,router(),n);
+        auto errors=at::stack({q.ne(ref_q).sum(),scales.ne(ref_s).sum(),ids.ne(ref.ids).sum(),
+            weights.view(at::kInt).ne(ref.weights.view(at::kInt)).sum(),
+            at::isfinite(weights).logical_not().sum(),at::isfinite(part).logical_not().sum()});
+        auto all=group.gather(errors).sum(0,false).cpu().contiguous();
+        const auto* e=all.const_data_ptr<int64_t>();
+        TORCH_CHECK(!e[0] && !e[1] && !e[2] && !e[3] && !e[4] && !e[5],
+                    "FRONT6 input mismatch T=",n," q=",e[0]," scales=",e[1]," ids=",e[2],
+                    " weights=",e[3]," nonfinite_weights=",e[4]," nonfinite_projection=",e[5]);
+        expected=fi_->run(packed_,scales_,ref_q,ref.ids,ref.weights,true,slot,ref_s).clone();
+        slot.fill_(NAN);
+    }
+    if(profile_layer_) profile_routes(profile_layer_,ids,fi_->capacity(true));
+    auto result=fi_->run(packed_,scales_,q,ids,weights,true,slot,scales);
+    if(audit) {
+        auto errors=at::stack({result.view(at::kByte).ne(expected.view(at::kByte)).sum(),
+                               at::isfinite(result).logical_not().sum()});
+        auto all=group.gather(errors).sum(0,false).cpu().contiguous();
+        const auto* e=all.const_data_ptr<int64_t>();
+        TORCH_CHECK(!e[0] && !e[1],"FRONT6 FI BF16 mismatch T=",n," bytes=",e[0]," nonfinite=",e[1]);
+    }
+    if(!rank) {
+        static thread_local unsigned calls[2][2]{};
+        auto& count=calls[audit][n==16384];
+        if(++count==1 || (audit && !(count%92)))
+            std::cerr<<"[front6] T="<<n<<" blocks="<<Panel::blocks<<" layers="<<count
+                     <<(audit ? " audit=1 mx_exact=1 routes_exact=1 fi_exact=1" : " audit=0")<<"\n";
+    }
+    // All inputs are consumed locally on main before SHARED5 can write its
+    // own rows. The existing SHARED5 fence protects the later remote reads.
+    return result;
+}
+
 at::Tensor Experts::forward_fp32(const Parallel& group, const at::Tensor& normed,
                                  const at::Tensor& projection, bool wide4,
-                                 const at::Tensor& routed_slot) const {
+                                 const at::Tensor& routed_slot,front6::Lane lane) const {
     TORCH_CHECK(fp32_latent(),"FP32 latent requires FI front mode");
     if (wide4) {
+        if(lane.side && front6::Panel{int(normed.size(0))}.supported(fi_->capacity(true)) && use_front6())
+            return forward6(group,normed,projection,routed_slot,lane);
         auto [latent,scales]=fi_->project4(group,normed,projection,routed_slot);
         return forward(group,normed,latent,true,routed_slot,scales);
     }
@@ -326,13 +449,7 @@ at::Tensor Experts::forward(const Parallel& group, const at::Tensor& normed, con
                      : at::mm(input.to(at::kFloat), gate_.t());
     if (!mode) scores.sigmoid_();
     timing::mark(timing::Stage::router);
-    Routes routes;
-    if (mode) {
-        routes.ids = at::empty({count,moe::topk}, scores.options().dtype(at::kLong));
-        routes.weights = at::empty({count,moe::topk}, scores.options());
-        check(cloudsllm_router3(count, scores.const_data_ptr<float>(), bias_.const_data_ptr<float>(),
-            routes.weights.data_ptr<float>(), routes.ids.data_ptr<int64_t>(), stream.stream()));
-    } else routes = reference_routes(scores,bias_);
+    Routes routes=mode ? fused_routes(scores,bias_,stream.stream()) : reference_routes(scores,bias_);
     if(tc) {
         auto audit=std::getenv("CLOUDSLLM_GATE4_AUDIT");
         if(audit && !std::strcmp(audit,"1")) audit_gate4(group,input,gate_,bias_,routes);

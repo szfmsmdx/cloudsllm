@@ -16,7 +16,8 @@ def _arena_mib():
     # collective. Agree on modes over CPU Gloo before NCCL, KDA, or NVLS.
     # Keep paths, the rest of the environment and rank-local logging private.
     flags = (
-        "PEER_MIB", "KDA3", "MIX3", "TAIL3", "WIDE4", "REDUCE4", "SHARED5",
+        "PEER_MIB", "KDA3", "MIX3", "TAIL3", "WIDE4", "REDUCE4", "SHARED5", "PIPE6", "FI_BASELINE6",
+        "FRONT6", "FRONT6_AUDIT",
         "INDEX3", "INDEX3_NCCL", "INDEX3_AUDIT", "PICK3", "PICK3_AUDIT",
         "SCORE5", "SCORE5_AUDIT", "LOCAL_KV4", "LOCAL_KV4_AUDIT",
         "MLA4", "MLA4_SMALL", "MLA4_PACK", "MLA4_AUDIT",

@@ -218,6 +218,10 @@ uint64_t age(const Client& c) {
     return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-c.arrival).count();
 }
 
+int64_t tick(Clock::time_point t=Clock::now()) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+
 std::string_view option(const char* name) {
     const char* s=std::getenv(name);
     return s?s:"";
@@ -237,13 +241,17 @@ class Scheduler {
     size_t reserved_=0;
     int rounds_=0;
     schedule::LongPrefill long_prefill_=schedule::long_prefill(option("CLOUDSLLM_LONG_PREFILL"));
-    bool refill_=option("CLOUDSLLM_REFILL")=="1", replenished_=false;
+    const bool refill_=option("CLOUDSLLM_REFILL")=="1";
+    int replenished_=0;
     const bool wide_=option("CLOUDSLLM_WIDE4")=="1";
     const bool drain_=wide_ && cfg_.prefill_chunk>=8192 &&
         long_prefill_==schedule::LongPrefill::large && option("CLOUDSLLM_DRAIN4")=="1";
     const schedule::Overlap overlap_=wide_ && refill_ && cfg_.prefill_chunk>=8192 &&
         long_prefill_==schedule::LongPrefill::large
         ? schedule::overlap(option("CLOUDSLLM_OVERLAP5")) : schedule::Overlap::off;
+    const bool late_=overlap_==schedule::Overlap::sustained && option("CLOUDSLLM_LAST6")=="1";
+    const bool trace_=option("CLOUDSLLM_PLAN6_LOG")=="1";
+    schedule::LastCall last_;
     void activate(std::span<const PagePool::PageId> ids) {
         if (!storage_.enabled() || ids.empty()) return;
         auto transfers=storage_.pin(ids);
@@ -325,6 +333,7 @@ class Scheduler {
             if (c.output.sent()==Word(n)) {
                 stats_->ttft_us+=age(c);
                 ++stats_->first_tokens;
+                if (trace_) std::cerr<<"plan6 first ns="<<tick()<<" id="<<c.sequence<<"\n";
             }
             if (stop || !c.output.remaining()) {
                 c.finish(t.cached,stop);
@@ -343,7 +352,21 @@ class Scheduler {
         return schedule::pressure(overlap_,stats_->queued.load(),cfg_.prefill_batch,free_.size(),
                                   replenished_,body.started);
     }
-    void prefill(const std::vector<Task*>& waiting,bool shared) {
+    bool last_call(int steps) {
+        if (!last_.available(steps,replenished_,cfg_.prefill_batch,int(active_.size())-1,
+                             cfg_.max_active) || free_.empty() || !stats_->queued.load()) return false;
+        // Only inspect the head. If long or temporarily out of page budget it
+        // stays in head_ for the next ordinary admission. Never wait for work.
+        if (!head_) head_=listener_.take(false);
+        if (!head_ || !schedule::LastCall::short_prompt(head_->input.prompt.size())) return false;
+        auto before=active_.size();
+        admit();
+        if (active_.size()==before) return false;
+        ++replenished_;
+        last_.join();
+        return true;
+    }
+    void prefill(std::vector<Task*>& waiting,bool shared) {
         std::vector<schedule::Pending> info;
         for (auto* row : waiting) {
             info.push_back({int(row->sequence.committed_tokens()),int(row->client->input.prompt.size())});
@@ -353,7 +376,17 @@ class Scheduler {
         const bool allow=shared && !pressure(*waiting.front());
         auto budget=schedule::shared_budget(overlap_,cfg_.prefill_chunk,allow);
         auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow);
-        if (!plan.final) replenished_=false;
+        bool joined=late_ && allow && !plan.final && waiting.size()==1 && last_call(plan.steps);
+        if (joined) {
+            auto& task=active_.back();
+            waiting.push_back(&task);
+            info.push_back({int(task.sequence.committed_tokens()),int(task.client->input.prompt.size())});
+            plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_);
+        }
+        if (!plan.final) {
+            replenished_=0;
+            last_.advanced();
+        }
         int count=plan.steps;
         if (option("CLOUDSLLM_PLAN4_LOG")=="1") {
             std::cerr<<"plan4 rows="<<plan.rows.size()<<" steps="<<count
@@ -369,6 +402,12 @@ class Scheduler {
                 --stats_->queued;
                 ++stats_->running;
                 task.started=true;
+                if (trace_) {
+                    auto& c=*task.client;
+                    std::cerr<<"plan6 admit ns="<<tick()<<" id="<<c.sequence
+                             <<" arrival="<<tick(c.arrival)<<" enqueued="<<tick(c.enqueued)
+                             <<" prompt="<<c.input.prompt.size()<<" late="<<joined<<"\n";
+                }
             }
             ensure(task,count);
             h.add(task.slot,task.sequence,count);
@@ -376,7 +415,11 @@ class Scheduler {
             h.tokens.insert(h.tokens.end(),begin,begin+count);
         }
         for (auto index : plan.rows) h.table(waiting[index]->sequence,storage_);
+        if (trace_) std::cerr<<"plan6 prefill ns="<<tick()<<" id="<<waiting[plan.rows.front()]->client->sequence
+                             <<" steps="<<count<<" rows="<<plan.rows.size()<<" final="<<plan.final
+                             <<" queued="<<stats_->queued.load()<<" credit="<<last_.credit()<<"\n";
         auto outputs=team_.call({Op::prefill,int(plan.rows.size()),count,h.span,plan.final},&h);
+        if (trace_) std::cerr<<"plan6 returned ns="<<tick()<<" steps="<<count<<"\n";
         ++stats_->prefill_passes;
         stats_->prefill_requests+=plan.rows.size();
         stats_->prefill+=plan.rows.size()*count;
@@ -456,6 +499,7 @@ public:
                 return schedule::Pending{int(r->sequence.committed_tokens()),
                                          int(r->client->input.prompt.size())}.tail();
             });
+            if (pending.empty()) last_={};
             if (schedule::can_admit(pending.empty(),refill_,tail,replenished_)) {
                 auto previous=pending.size();
                 while (int(pending.size())<cfg_.prefill_batch && !free_.empty()) {
@@ -464,7 +508,7 @@ public:
                     if (active_.size()==before) break;
                     pending.push_back(&active_.back());
                 }
-                if (pending.size()>previous) replenished_=true;
+                if (pending.size()>previous) replenished_=int(pending.size()-previous);
             }
             int n=verify.size()+single.size();
             const bool near_finish=drain_ && n && single.empty() && pending.size()==1 &&
@@ -474,13 +518,24 @@ public:
             bool shared=schedule::competing(overlap_,n,int(single.size()),int(pending.size()),
                                             tail,pending.empty() || pressure(*pending.front()));
             bool burst=shared && overlap_==schedule::Overlap::balanced;
-            if (!pending.empty() && rounds_>=schedule::gap(n,cfg_.max_active,cfg_.decode_interval,
-                                                          near_finish || burst)) {
+            int gap=schedule::gap(n,cfg_.max_active,cfg_.decode_interval,near_finish || burst);
+            if (late_) {
+                bool ready=last_.credit() && single.empty() &&
+                    std::any_of(pending.begin(),pending.end(),[](Task* t) {
+                        return !t->started && schedule::LastCall::short_prompt(t->client->input.prompt.size());
+                    });
+                gap=last_.next_gap(gap,ready);
+                if (trace_ && ready && n && !gap) std::cerr<<"plan6 redeem ns="<<tick()<<"\n";
+            }
+            if (!pending.empty() && rounds_>=gap) {
                 prefill(pending,schedule::widen(overlap_,shared,n,cfg_.max_active));
                 rounds_=0;
             } else if (n) {
+                if (trace_) std::cerr<<"plan6 decode ns="<<tick()<<" rows="<<n
+                                     <<" moved="<<last_.joined()<<"\n";
                 decode(verify,true);
                 decode(single,false);
+                last_.decoded();
                 ++stats_->decode_passes;
                 rounds_=std::min(rounds_+1,cfg_.decode_interval);
             }

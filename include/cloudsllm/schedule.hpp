@@ -79,6 +79,37 @@ constexpr int shared_budget(Overlap policy,int budget,bool shared) {
     return shared && policy==Overlap::balanced ? std::min(budget,8192) : budget;
 }
 
+// One additional FIFO tail before a wide body. Move one verification pass
+// forward, then spend that credit on the very next waiting tail only. Never
+// let credit skip the decode opportunity between two long body chunks.
+class LastCall {
+    enum class State { idle, joined, verified, credit };
+    State state_=State::idle;
+public:
+    constexpr bool available(int steps,int filled,int batch,int decoders,int limit) const {
+        return state_==State::idle && steps==16384 && filled>0 && filled+2<=batch &&
+               decoders>0 && (decoders+1)*4<limit;
+    }
+    static constexpr bool short_prompt(std::size_t length) { return length && length<=256; }
+    constexpr void join() { state_=State::joined; }
+    constexpr bool joined() const { return state_==State::joined; }
+    constexpr bool credit() const { return state_==State::credit; }
+    constexpr void decoded() {
+        if (joined()) state_=State::verified;
+    }
+    constexpr void advanced() {
+        state_=state_==State::verified ? State::credit : State::idle;
+    }
+    constexpr int next_gap(int regular,bool short_waiting) {
+        if (credit()) {
+            state_=State::idle;
+            if (short_waiting && regular==1) return 0;
+        }
+        if (state_==State::verified) return 0;
+        return joined() ? std::min(1,regular) : regular;
+    }
+};
+
 // Select a rectangular slice of real prompt tokens. Never advance any row
 // over padding, a snapshot boundary or the end of its own prompt.
 inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
