@@ -32,7 +32,7 @@ make -f tools/gpu.mk FLASHINFER=1 -j8
 
 ## 单卡正确性和计时
 
-先按[模型检查流程](../README.md#检查模型)核验本机快照，将 `MODEL` 指向该目录。只向测试进程暴露一张空闲 B300。第一条命令使用随机输入、真实 checkpoint 权重和 gate。第二条强制覆盖 EP 边界，顺序计算八个分片再求和。
+先按[模型检查流程](benchmark.md#检查模型)核验本机快照，将 `MODEL` 指向该目录。只向测试进程暴露一张空闲 B300。第一条命令使用随机输入、真实 checkpoint 权重和 gate。第二条强制覆盖 EP 边界，顺序计算八个分片再求和。
 
 ```sh
 CUDA_VISIBLE_DEVICES=0 python3 -B tests/flashinfer/bench.py "$CLOUDSLLM_FI_PACKAGE" \
