@@ -216,6 +216,10 @@ cudaError_t select_pass(const float* all,int span,dim3 grid,Scratch tmp,cudaStre
     refine<Shift,Bits><<<grid.y,512,0,stream>>>(tmp);
     return cudaGetLastError();
 }
+
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+#include "select_shortlist.cuh"
+#endif
 } // namespace
 
 cudaError_t enumerate(Layout m,int first,int n,int count,int64_t* ids,cudaStream_t stream) {
@@ -258,6 +262,13 @@ extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int
     auto prefix=reinterpret_cast<Pair*>(hist+bins*n);
     Scratch tmp{cursor,hist,prefix,reinterpret_cast<unsigned*>(prefix+tiles*n),m};
     dim3 grid(tiles,n);
+#ifdef CLOUDSLLM_SHORTLIST_TOPK
+    // Strictly a prefill specialization. Reuse the stock mask space, including
+    // the per-tile ranges, without changing the public workspace contract.
+    if (m.lengths && m.batch==1 && (m.steps==2048 || m.steps==4096) &&
+        span>=40960 && shortlist::fits(tiles))
+        return shortlist::select(all,out,tmp,grid,stream);
+#endif
     auto err=select_pass<21,11>(all,span,grid,tmp,stream);
     if (err!=cudaSuccess) return err;
     err=select_pass<10,11>(all,span,grid,tmp,stream);
