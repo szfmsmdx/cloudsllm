@@ -26,6 +26,7 @@ def bind(path):
     ct.CDLL("libcuda.so.1",mode=ct.RTLD_GLOBAL)
     lib=ct.CDLL(str(path.resolve()))
     lib.dcp4_publish.argtypes=[Layout,P,P,ct.c_size_t,I,P]
+    lib.dcp6_publish.argtypes=[Layout,P,P,ct.c_size_t,P]
     lib.dcp4_gather.argtypes=[Layout,P,P,I,I,I,P,P,P,P]
     return lib
 
@@ -75,6 +76,23 @@ def check(lib,p,t,rank,handle,buf):
         for peer in range(8):
             call(lib.dcp4_publish,layout(peer),raw[peer].data_ptr(),dest,size,0,stream)
     assert torch.equal(ref,panel) and (buf[size:]==141).all(),(rank,p,t,"page or guard")
+    # KV6 is a multicast-only, wide SCORE5 branch. Check both rejection and
+    # a warmed side stream consuming the shuffled, partially padded pages.
+    assert lib.dcp6_publish(m,*args,size-1,stream)==1
+    assert lib.dcp6_publish(layout(rank,4096),*args,size,stream)==1
+    if stride%256:
+        assert lib.dcp6_publish(m,*args,size,stream)==1
+    capped=bool(handle and not stride%256)
+    if capped:
+        barrier()
+        buf.fill_(223)
+        barrier()
+        side=torch.cuda.Stream(priority=-1)
+        side.wait_stream(torch.cuda.current_stream())
+        call(lib.dcp6_publish,m,*args,size,side.cuda_stream)
+        torch.cuda.current_stream().wait_stream(side)
+        barrier()
+        assert torch.equal(ref,panel) and (buf[size:]==223).all(),(rank,p,t,"KV6 page or guard")
     # Mix recent and older keys. Keep the final position of the final tile
     # visible, introduce -1 even in long rows, and test causal short prefixes.
     row=torch.arange(n,device="cuda")[:,None]
@@ -118,7 +136,7 @@ def check(lib,p,t,rank,handle,buf):
         times.append(1000*a.elapsed_time(b))
     if handle:barrier()
     print(json.dumps(dict(past=p,t=t,rank=rank,multicast=bool(handle),padded=8*stride,
-                          panel_bytes=size,bf16_bytes=n*K*D*2,ids=n*K,exact=True,
+                          panel_bytes=size,bf16_bytes=n*K*D*2,ids=n*K,exact=True,kv6=capped,
                           audit_detected=True,gather_us=round(median(times[1:]),3))),flush=True)
 
 @torch.no_grad()

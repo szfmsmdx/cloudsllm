@@ -245,9 +245,7 @@ constexpr int page_vecs=8*kv_dim/sizeof(uint4);
 static_assert(kv_dim==576 && page_vecs==288);
 
 template<bool Multicast>
-__global__ void publish_rows4(Layout m,const uint4* __restrict__ pages,
-                             uint4* __restrict__ panel) {
-    int page=blockIdx.x;
+__device__ __forceinline__ void publish_page(Layout m,const uint4* pages,uint4* panel,int page) {
     int t=threadIdx.x;
     int local=page*8+t/(kv_dim/16);
     uint4 v{};
@@ -261,8 +259,23 @@ __global__ void publish_rows4(Layout m,const uint4* __restrict__ pages,
     if constexpr(Multicast) {
         asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0],{%1,%2,%3,%4};"
                      ::"l"(dest),"r"(v.x),"r"(v.y),"r"(v.z),"r"(v.w):"memory");
-        asm volatile("fence.proxy.alias;":::"memory");
     } else *dest=v;
+}
+
+template<bool Multicast>
+__global__ void publish_rows4(Layout m,const uint4* __restrict__ pages,
+                              uint4* __restrict__ panel) {
+    publish_page<Multicast>(m,pages,panel,blockIdx.x);
+    if constexpr(Multicast)asm volatile("fence.proxy.alias;":::"memory");
+}
+
+// Leave enough SMs for the three PICK3 kernels. Drain all stores from
+// each thread before allowing the main stream to enter its TP8 fence.
+__global__ void publish_rows6(Layout m,const uint4* __restrict__ pages,
+                              uint4* __restrict__ panel) {
+    for(int page=blockIdx.x;page<m.local_span/8;page+=gridDim.x)
+        publish_page<true>(m,pages,panel,page);
+    asm volatile("fence.proxy.alias;":::"memory");
 }
 
 // Four selected rows per 288-thread CTA. Each lane expands eight FP8 values
@@ -308,13 +321,25 @@ inline bool local4_shape(Layout m) {
            m.local_span%8==0 && m.local_span>=m.steps/ranks && m.local_span<=65536 &&
            unsigned(m.rank)<ranks;
 }
+inline bool can_publish(Layout m,const uint8_t* pages,uint8_t* panel,size_t capacity) {
+    return local4_shape(m) && m.pages && pages && panel && m.columns>0 && m.rows>0 &&
+           capacity>=size_t(ranks)*m.local_span*kv_dim && !(m.rows%8) &&
+           !((uintptr_t(panel)|uintptr_t(pages))&15);
+}
 } // namespace
+
+extern "C" cudaError_t dcp6_publish(Layout m,const uint8_t* pages,uint8_t* panel,
+                                     size_t capacity,cudaStream_t stream) {
+    if((m.steps!=8192 && m.steps!=16384) || m.local_span%256 ||
+       !can_publish(m,pages,panel,capacity))return cudaErrorInvalidValue;
+    publish_rows6<<<8,page_vecs,0,stream>>>(m,reinterpret_cast<const uint4*>(pages),
+                                             reinterpret_cast<uint4*>(panel));
+    return cudaGetLastError();
+}
 
 extern "C" cudaError_t dcp4_publish(Layout m,const uint8_t* pages,uint8_t* panel,
                                      size_t capacity,int multicast,cudaStream_t stream) {
-    if(!local4_shape(m) || !m.pages || !pages || !panel || m.columns<=0 || m.rows<=0 ||
-       capacity<size_t(ranks)*m.local_span*kv_dim || m.rows%8 ||
-       ((uintptr_t(panel)|uintptr_t(pages))&15))return cudaErrorInvalidValue;
+    if(!can_publish(m,pages,panel,capacity))return cudaErrorInvalidValue;
     auto fn=multicast?publish_rows4<true>:publish_rows4<false>;
     fn<<<m.local_span/8,page_vecs,0,stream>>>(m,reinterpret_cast<const uint4*>(pages),
                                              reinterpret_cast<uint4*>(panel));

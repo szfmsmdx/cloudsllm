@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <vector>
 #include <cstdlib>
 #include "cloudsllm/network.hpp"
@@ -256,16 +257,96 @@ void audit_score5(Parallel& group,Layout m,const Tensor& q,const Tensor& gates,
         static_cast<long long>(scores.numel())*ranks);
 }
 
+// The index panel is dead after the SCORE5 release gate. Only borrow the
+// input region, never the residual output or the monotonic signal slots.
+namespace r3=residual3;
+constexpr size_t kv4_capacity=size_t(r3::wide_rows)*(r3::latent+r3::hidden)*sizeof(bf);
+static_assert(kv4_capacity>=size_t(index3_max_span)*kv_dim && ranks==8);
+
+// One lane per page pool. Only the capped page kernel runs here; all
+// collectives and tensor allocations stay on the model stream.
+struct Kv6Lane {
+    cudaStream_t side{};
+    cudaEvent_t ready{},done{};
+    Kv6Lane()=default;
+    Kv6Lane(const Kv6Lane&)=delete;
+    Kv6Lane& operator=(const Kv6Lane&)=delete;
+    ~Kv6Lane() {
+        if(done) cudaEventDestroy(done);
+        if(ready) cudaEventDestroy(ready);
+        if(side) cudaStreamDestroy(side);
+    }
+    static Kv6Lane* acquire(std::unique_ptr<Kv6Lane>& cache) {
+        // Recheck after eager warm-up. Never use or create a side stream
+        // during capture; the original serial publication stays graph-safe.
+        cudaStreamCaptureStatus status;
+        C10_CUDA_CHECK(cudaStreamIsCapturing(current(),&status));
+        if(status!=cudaStreamCaptureStatusNone)return nullptr;
+        if(!cache) {
+            auto fresh=std::make_unique<Kv6Lane>();
+            C10_CUDA_CHECK(cudaStreamCreateWithPriority(&fresh->side,cudaStreamNonBlocking,-1));
+            C10_CUDA_CHECK(cudaEventCreateWithFlags(&fresh->ready,cudaEventDisableTiming));
+            C10_CUDA_CHECK(cudaEventCreateWithFlags(&fresh->done,cudaEventDisableTiming));
+            cache=std::move(fresh);
+        }
+        return cache.get();
+    }
+    template<class Select>
+    void run(Parallel& group,Layout m,const uint8_t* src,Select&& select) {
+        auto main=current();
+        auto mc=static_cast<uint8_t*>(group.multicast3());
+        // Move the original pre-publication gate ahead of PICK3, keeping
+        // the number and order of TP8 gates identical to the serial path.
+        group.fence3();
+        C10_CUDA_CHECK(cudaEventRecord(ready,main));
+        C10_CUDA_CHECK(cudaStreamWaitEvent(side,ready,0));
+        try {
+            C10_CUDA_CHECK(dcp6_publish(m,src,mc,kv4_capacity,side));
+            C10_CUDA_CHECK(cudaEventRecord(done,side));
+            select();
+            C10_CUDA_CHECK(cudaStreamWaitEvent(main,done,0));
+        } catch (...) {
+            // Do not let pages/lengths expire while the publisher reads them.
+            (void)cudaStreamSynchronize(side);
+            throw;
+        }
+        group.fence3(); // All owners visible, including the last remote store.
+    }
+};
+
+// Compare the entire candidate panel without replacing it: each rank
+// builds its legacy shard locally and NCCL supplies the seven peer shards.
+void audit_kv6(Parallel& group,Layout m,const uint8_t* src,int number) {
+    const int64_t owned=int64_t(m.local_span)*kv_dim;
+    auto data=group.storage3().view(at::kByte).narrow(0,0,ranks*owned);
+    auto tmp=at::empty_like(data);
+    C10_CUDA_CHECK(dcp4_publish(m,src,tmp.data_ptr<uint8_t>(),tmp.nbytes(),0,current()));
+    auto ref=group.gather(tmp.narrow(0,m.rank*owned,owned)).flatten();
+    auto wrong=group.gather(ref.ne(data).sum().reshape({1})).sum().item<int64_t>();
+    TORCH_CHECK(!wrong,"KV6 changed ",wrong," bytes at index layer ",number);
+    if(!m.rank)
+        std::fprintf(stderr,"kv6_audit {\"layer\":%d,\"steps\":%d,\"span\":%d,"
+            "\"bytes_per_rank\":%lld,\"kv_exact\":true,\"ordered_ids_exact\":true}\n",
+            number,m.steps,ranks*m.local_span,static_cast<long long>(ranks*owned));
+}
+
+struct Retrieval { Tensor ids; bool kv_ready; };
+
 // Each rank already owns a contiguous group of queries at compact_attention.
 // Project just those rows and deliver *keys* to that owner instead of scores.
 // Parallel::gather and multicast both finish all stores before peer KV reads.
-Tensor retrieve3(Parallel& group,Layout m,const bf* index,const Tensor& x,
-                 const Tensor& qa,const Tensor& wq,const Tensor& mix,int number,
-                 const Tensor& pages,const Tensor& lengths,bool audit) {
+Retrieval retrieve3(Parallel& group,Layout m,const bf* index,const Tensor& x,
+                    const Tensor& qa,const Tensor& wq,const Tensor& mix,int number,
+                    const Tensor& pages,const Tensor& lengths,bool audit,
+                    const uint8_t* kv6_src,std::unique_ptr<Kv6Lane>& cache) {
     const int n=m.steps/ranks, first=m.rank*n;
     TORCH_CHECK(index3_panel(m),"Invalid FP8 DCP query or key panel");
     const bool pick3=enabled3("CLOUDSLLM_PICK3") && index4_available();
-    const bool check_pick=pick3 && enabled3("CLOUDSLLM_PICK3_AUDIT");
+    const bool multicast=group.multicast3() && !enabled3("CLOUDSLLM_INDEX3_NCCL");
+    const bool fast=multicast && index5_panel(m) && enabled3("CLOUDSLLM_SCORE5");
+    auto* lane=kv6_src && fast && pick3 ? Kv6Lane::acquire(cache) : nullptr;
+    const bool check_kv6=lane && enabled3("CLOUDSLLM_KV6_AUDIT");
+    const bool check_pick=pick3 && (check_kv6 || enabled3("CLOUDSLLM_PICK3_AUDIT"));
     const auto legacy_bytes=cloudsllm_select_workspace(n,m.local_span);
     TORCH_CHECK(legacy_bytes,"Invalid index selector workspace");
     // The adaptive kernel reserves a fixed 64 KiB per query regardless
@@ -281,13 +362,11 @@ Tensor retrieve3(Parallel& group,Layout m,const bf* index,const Tensor& x,
     auto w=at::empty({n,num_heads},floats);
     auto scores=at::empty({ranks,n,m.local_span},floats);
     auto ids=at::empty({n,top_k},x.options().dtype(at::kLong));
-    bool multicast=group.multicast3() && !enabled3("CLOUDSLLM_INDEX3_NCCL");
     if(multicast)TORCH_CHECK(group.storage3().nbytes()>=
         size_t(ranks)*m.local_span*index3_bytes,"DCP multicast panel too small");
     Tensor local,all;
     if(!multicast)local=at::empty({m.local_span,index3_bytes},bytes);
     auto dst=multicast?static_cast<uint8_t*>(group.multicast3()):local.data_ptr<uint8_t>();
-    bool fast=multicast && index5_panel(m) && enabled3("CLOUDSLLM_SCORE5");
     auto pack=fast?index5_pack:index3_pack;
     auto score=fast?load_score5():index3_score;
     if(multicast)group.fence3();
@@ -305,10 +384,15 @@ Tensor retrieve3(Parallel& group,Layout m,const bf* index,const Tensor& x,
         audit_score5(group,m,q,gates,index,q8,w,scores,lengths,number);
     auto scratch=at::empty({int64_t(size)},bytes);
     auto select_rows=pick3?index4_select:index3_select;
-    C10_CUDA_CHECK(select_rows(m,scores.data_ptr<float>(),ids.data_ptr<int64_t>(),
-                               scratch.data_ptr(),size,current()));
+    auto select=[&] {
+        C10_CUDA_CHECK(select_rows(m,scores.data_ptr<float>(),ids.data_ptr<int64_t>(),
+                                   scratch.data_ptr(),size,current()));
+    };
+    if(lane)lane->run(group,m,kv6_src,select);
+    else select();
     if(check_pick)
         audit_pick3(group,m,scores,ids,scratch,number);
+    if(check_kv6)audit_kv6(group,m,kv6_src,number);
     if(audit)audit3(group,m,pages,lengths,index,q,gates,scores,ids,number);
     if(!number && !m.rank && enabled3("CLOUDSLLM_INDEX3_TRACE")) {
         std::fprintf(stderr,"index3 fp8 t=%d padded=%d transport=%s\n",
@@ -316,12 +400,14 @@ Tensor retrieve3(Parallel& group,Layout m,const bf* index,const Tensor& x,
         if(fast)std::fprintf(stderr,"score5 dcp t=%d padded=%d\n",m.steps,m.local_span*ranks);
         if(pick3)std::fprintf(stderr,"pick3 adaptive t=%d padded=%d\n",m.steps,m.local_span*ranks);
     }
-    return ids;
+    return {ids,lane!=nullptr};
 }
 }
 
 struct PagedPool::Impl {
     std::shared_ptr<Parallel> group;
+    std::unique_ptr<Kv6Lane> kv6;
+    unsigned kv6_logged=0;
     int rows, layers;
     uint8_t* local = nullptr;
     std::array<uint8_t*,ranks> peers{};
@@ -450,6 +536,13 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
 
     int count = std::min(top_k,m.local_span*ranks);
     int first = rank*n;
+    const bool wide_rows=rows==8192 || rows==16384;
+    const bool local_slot=b==1 && (wide_rows || rows==2048 || rows==4096) &&
+        span<=index3_max_span && count==top_k && enabled3("CLOUDSLLM_WIDE4") &&
+        enabled3("CLOUDSLLM_LOCAL_KV4") && p.group->multicast3() &&
+        p.group->storage3().numel()==r3::buffer_elems(r3::wide_rows);
+    const bool wide_local=local_slot && wide_rows;
+    bool kv_ready=false;
     Tensor ids;
     [[maybe_unused]] bool prefix_ids=false;
     if (span<=top_k) {
@@ -471,7 +564,10 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
         // KV / index state have already been written in their usual layout.
         m.local_span=((m.local_span+127)/128)*128;
         bool audit=!p.audited3[number_] && enabled3("CLOUDSLLM_INDEX3_AUDIT");
-        ids=retrieve3(*p.group,m,index,x,qa,wq_,mix_,number_,pages,lengths,audit);
+        const auto* src=wide_local && enabled3("CLOUDSLLM_KV6") ? p.local+offset : nullptr;
+        auto selected=retrieve3(*p.group,m,index,x,qa,wq_,mix_,number_,pages,lengths,audit,src,p.kv6);
+        ids=std::move(selected.ids);
+        kv_ready=selected.kv_ready;
         prefix_ids=true; // Both selectors put strictly higher scores before ties.
         if(audit)p.audited3[number_]=true;
     } else {
@@ -515,31 +611,33 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
     }
     auto invalid=ids<0;
     timing::mark(timing::Stage::topk);
-    // The previous index panel is no longer live. Only borrow the input
-    // region of the wide arena, never the residual output or signal slots.
-    namespace r3=residual3;
-    constexpr size_t kv4_capacity=size_t(r3::wide_rows)*(r3::latent+r3::hidden)*sizeof(bf);
-    static_assert(kv4_capacity>=size_t(index3_max_span)*kv_dim);
     bool small4=false;
 #ifdef CLOUDSLLM_USE_FLASHINFER
     // Never rely on the fallback's unsorted ATen topk to put -1 last.
     small4=b==1 && (rows==2048 || rows==4096) && prefix_ids && span>=rows &&
            Mla4::small(n);
 #endif
-    const bool local4=b==1 && (rows==8192 || rows==16384 || small4) &&
-        span<=index3_max_span && count==top_k && enabled3("CLOUDSLLM_WIDE4") &&
-        enabled3("CLOUDSLLM_LOCAL_KV4") && p.group->multicast3() &&
-        p.group->storage3().numel()==r3::buffer_elems(r3::wide_rows);
+    const bool local4=wide_local || (local_slot && small4);
     const bool check4=local4 && enabled3("CLOUDSLLM_LOCAL_KV4_AUDIT");
     Tensor mismatch;
     if(local4) {
         if(check4)mismatch=at::zeros({1},pages.options());
-        p.group->fence3();
-        C10_CUDA_CHECK(dcp::dcp4_publish(m,p.local+offset,
-            static_cast<uint8_t*>(p.group->multicast3()),kv4_capacity,1,current()));
-        p.group->fence3();
-        if(!number_ && !rank && enabled3("CLOUDSLLM_INDEX3_TRACE"))
-            std::fprintf(stderr,"local_kv4 multicast t=%d padded=%d\n",rows,m.local_span*ranks);
+        if(!kv_ready) {
+            p.group->fence3();
+            C10_CUDA_CHECK(dcp::dcp4_publish(m,p.local+offset,
+                static_cast<uint8_t*>(p.group->multicast3()),kv4_capacity,1,current()));
+            p.group->fence3();
+        }
+        if(!number_ && !rank) {
+            const unsigned bit=rows==16384 ? 2u : 1u;
+            if(kv_ready && !(p.kv6_logged&bit)) {
+                p.kv6_logged|=bit;
+                std::fprintf(stderr,"[kv6] T=%d blocks=8 padded=%d\n",rows,m.local_span*ranks);
+            }
+            if(enabled3("CLOUDSLLM_INDEX3_TRACE"))
+                std::fprintf(stderr,"local_kv4 multicast t=%d padded=%d kv6=%d\n",
+                             rows,m.local_span*ranks,int(kv_ready));
+        }
     }
     // Multiply q_nope by Wk before reading compact keys. The 64 unrotated
     // channels stay in the dot product; softmax still uses sqrt(192).

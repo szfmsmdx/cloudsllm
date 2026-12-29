@@ -554,10 +554,11 @@ struct Network::Impl {
             std::cerr << "FP32 router row sharding parts=4 mode=" << gate.code() << "\n";
         const int mode=int(enabled3("CLOUDSLLM_WIDE4")) | (int(enabled3("CLOUDSLLM_PIPE6"))<<1) |
                        (int(enabled3("CLOUDSLLM_SHARED5"))<<2) | (int(enabled3("CLOUDSLLM_FRONT6"))<<3) |
-                       (int(enabled3("CLOUDSLLM_FRONT6_AUDIT"))<<4);
+                       (int(enabled3("CLOUDSLLM_FRONT6_AUDIT"))<<4) |
+                       (int(enabled3("CLOUDSLLM_KV6"))<<5) | (int(enabled3("CLOUDSLLM_KV6_AUDIT"))<<6);
         auto agreed=group->gather(at::full({1},mode,head.options().dtype(at::kInt))).cpu();
         auto* flags=agreed.const_data_ptr<int>();
-        constexpr std::array names{"WIDE4","PIPE6","SHARED5","FRONT6","FRONT6_AUDIT"};
+        constexpr std::array names{"WIDE4","PIPE6","SHARED5","FRONT6","FRONT6_AUDIT","KV6","KV6_AUDIT"};
         for (int i=1;i<tp;++i)
             for(size_t j=0;j<names.size();++j)
                 TORCH_CHECK(!((flags[i]^flags[0])&(1<<j)), "Inconsistent CLOUDSLLM_",names[j]," across ranks");

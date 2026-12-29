@@ -17,6 +17,22 @@ T=16384 时，每卡每层原先按 256 行分片展开的 BF16 选中 KV 共 4.
 
 [适配器](../src/mla4.cpp) 单独编译为 `$CLOUDSLLM_FI_LIB/mla4.so`，使用 `$CLOUDSLLM_FI_PACKAGE/cubins` 和同一镜像的 sm103a `fmha_gen.so`。提供者路径默认取构建时的 Python 安装目录，迁移时可用 `CLOUDSLLM_MLA4_PROVIDER` 设置绝对路径。运行时只在 C++ 通过 TVM-FFI 调用，沿用当前流。临时空间为 256 MiB 及 n×128 个 int32 计数器。提供者加载失败或 ABI 不匹配直接报错。
 
+## 并行选择和 KV 多播
+
+`CLOUDSLLM_KV6=1` 只在 8K / 16K 单请求、八卡宽档多播、SCORE5 与 PICK3 均实际命中且已开启 LOCAL_KV4 时生效。默认关闭。SCORE5 要求 L 为 256 的倍数。每次调用前检查当前流；录图、强制 NCCL、短块、未命中上述任一条件时沿用原发布路径。
+
+```text
+打分完成 → 释放索引键面板 → 提前执行 KV 发布前的八卡栅栏
+  ├─ 主流：PICK3 从本卡 FP32 分数选有序 ID
+  └─ 旁流：8 个 CTA 按页表多播原始 FP8 KV
+           ↓ 主流等待旁流 → 八卡确认所有写入可见
+       已发布面板供 MLA4 或本地 gather 读取，末次读取后照常归还
+```
+
+只在八个 rank 的两次 eager 前向之间同步切换开关。每个页池首次命中各形状打印 `[kv6] T=… blocks=8`，逐轮查看 `CLOUDSLLM_INDEX3_TRACE=1` 下的 `local_kv4 … kv6=0/1`。对比时间时合看 TopK 和 attention：发布等待由前者计入。只关 KV6 即恢复串行。
+
+诊断轮同时设置 `CLOUDSLLM_KV6_AUDIT=1`。每个命中层重跑原选择器核对 ID 顺序，按原 KV4 方法在每卡本地构造自己的分片，经 NCCL 汇总后与多播面板逐字节比较。检查每次宽块的 24 条 `kv6_audit` 都有 `kv_exact` 和 `ordered_ids_exact`。关闭审计后再测速。独立回归可用八卡执行 `tests/local_kv4_check.py --library "$CLOUDSLLM_FI_LIB/_cloudsllm.so"`，检查乱序页、因果尾部填充、最大跨度和写入边界。
+
 ## 融合 Q 打包
 
 常规 GPU 构建已包含 `mla4_pack.o`。启用 `CLOUDSLLM_MLA4_PACK=1` 后，只有命中 MLA4 的行进入[打包核](../src/mla4_pack.cu)。直接读取 [96,n,512] 的 BMM 输出与 [n,96,192] 的最后 64 通道，一次写出 [n,128,576]。饱和 E4M3 转换合并限幅和舍入，同时把后 32 头写零。省掉 BF16 拼接、限幅临时量和全量预清零，不改变打分和选中 ID。
