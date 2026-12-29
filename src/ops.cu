@@ -1,4 +1,5 @@
 #include "cloudsllm/ops.cuh"
+#include <cstdint>
 
 namespace cloudsllm::ops {
 namespace {
@@ -35,6 +36,66 @@ __global__ void norm_rows(const T* x, const bf* w, bf* y, int width, int stride)
     for (int i = threadIdx.x; i < width; i += 256)
         y[i] = __float2bfloat16_rn(float(x[i]) * s * float(w[i]));
 }
+
+#ifdef CLOUDSLLM_QA_RMS
+// Q-A, BF16, width 1536. Cache all six 256-element strips in registers.
+// Pack adjacent lanes but keep norm_rows' FMA sequence and XOR reduction tree.
+template<int W> struct alignas(2 * W) Pack { bf v[W]; };
+
+template<int W, int Rows>
+__global__ void qa_rms(const bf* x, const bf* weight, bf* y) {
+    static_assert((W == 2 && Rows == 1) || (W == 8 && Rows == 4));
+    constexpr int width = 1536, lanes = 256 / W, subgroup = 32 / W;
+    const int row = blockIdx.x * Rows + threadIdx.y, tid = threadIdx.x;
+    const auto* input = reinterpret_cast<const Pack<W>*>(x + row * width);
+    const auto* gamma = reinterpret_cast<const Pack<W>*>(weight);
+    auto* output = reinterpret_cast<Pack<W>*>(y + row * width);
+    Pack<W> data[6];
+    float ss[W] = {};
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        data[i] = input[i * lanes + tid];
+        #pragma unroll
+        for (int j = 0; j < W; ++j) {
+            float v = float(data[i].v[j]);
+            ss[j] = fmaf(v, v, ss[j]);
+        }
+    }
+    #pragma unroll
+    for (int d = subgroup / 2; d; d >>= 1) {
+        #pragma unroll
+        for (int j = 0; j < W; ++j)
+            ss[j] += __shfl_xor_sync(0xffffffff, ss[j], d);
+    }
+    #pragma unroll
+    for (int d = W / 2; d; d >>= 1) {
+        #pragma unroll
+        for (int j = 0; j < d; ++j) ss[j] += ss[j + d];
+    }
+    float total = ss[0];
+    if constexpr (lanes == 32) {
+        #pragma unroll
+        for (int d = 16; d >= subgroup; d >>= 1)
+            total += __shfl_xor_sync(0xffffffff, total, d);
+    } else {
+        __shared__ float partial[8];
+        if (tid % subgroup == 0) partial[tid / subgroup] = total;
+        __syncthreads();
+        total = partial[tid % 8];
+        #pragma unroll
+        for (int d = 4; d; d >>= 1) total += __shfl_xor_sync(0xffffffff, total, d);
+    }
+    float scale = rsqrtf(total / width + eps);
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        Pack<W> g = gamma[i * lanes + tid], result;
+        #pragma unroll
+        for (int j = 0; j < W; ++j)
+            result.v[j] = __float2bfloat16_rn(float(data[i].v[j]) * scale * float(g.v[j]));
+        output[i * lanes + tid] = result;
+    }
+}
+#endif
 
 __global__ void mix_rows(Mix a) {
     __shared__ float tmp[32], logits[9];
@@ -115,6 +176,18 @@ cudaError_t mix_norm(Mix inputs, int rows, cudaStream_t stream) {
 cudaError_t normalize(const void* x, bool fp32, const bf* gamma, bf* out,
                       int rows, int width, int stride, cudaStream_t stream) {
     if (rows <= 0 || width <= 0 || stride < width) return cudaErrorInvalidValue;
+#ifdef CLOUDSLLM_QA_RMS
+    if (!fp32 && width == 1536 && stride == width && (rows == 2048 || rows == 4096) &&
+        ((reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(gamma) |
+          reinterpret_cast<std::uintptr_t>(out)) & 15) == 0) {
+        const auto* input = static_cast<const bf*>(x);
+        if (rows == 4096)
+            qa_rms<8,4><<<rows / 4,dim3(32,4),0,stream>>>(input,gamma,out);
+        else
+            qa_rms<2,1><<<rows,128,0,stream>>>(input,gamma,out);
+        return cudaGetLastError();
+    }
+#endif
     if (fp32) norm_rows<<<rows,256,0,stream>>>(static_cast<const float*>(x),gamma,out,width,stride);
     else norm_rows<<<rows,256,0,stream>>>(static_cast<const bf*>(x),gamma,out,width,stride);
     return cudaGetLastError();

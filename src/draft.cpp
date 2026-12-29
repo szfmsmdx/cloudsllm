@@ -4,6 +4,7 @@
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAException.h>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include "cloudsllm/weights.hpp"
 
@@ -35,10 +36,34 @@ void check_uniforms(const Tensor& u, at::IntArrayRef shape, at::Device device) {
     at::_assert_async(((u >= 0) & (u < 1)).all(), "Expected uniforms in [0,1)");
 }
 
+// Keep the FP32 scan schedule used for a batch of two identical rows.
+// A single long CUDA scan may reassociate floating-point partial sums. A
+// second row is purely a scan work item, never an extra token, candidate,
+// request, or random draw. Leave all other sizes and the legacy mode alone.
+Tensor vocabulary_cdf(const Tensor& weights) {
+    const bool stable=[] {
+        const auto* s=std::getenv("CLOUDSLLM_STABLE_CDF");
+        TORCH_CHECK(!s || !std::strcmp(s,"0") || !std::strcmp(s,"1"),
+                    "CLOUDSLLM_STABLE_CDF must be 0 or 1");
+        return s && !std::strcmp(s,"1");
+    }();
+    if (!stable || !weights.is_cuda() || weights.scalar_type()!=at::kFloat ||
+        weights.dim()!=2 || weights.size(0)!=1 || weights.size(1)!=vocab)
+        return weights.cumsum(-1);
+    static thread_local bool announced=false;
+    if (!announced) {
+        std::fprintf(stderr,"stable_cdf rank=%d shape=1x%d scan_rows=2 fp32=1\n",
+                     int(weights.get_device()),vocab);
+        announced=true;
+    }
+    auto two=at::cat({weights,weights},0);
+    return two.cumsum(-1).narrow(0,0,1);
+}
+
 // Inverse CDF over nonnegative, not necessarily normalized weights. A final
 // clamp below 1 avoids sampling a zero-mass tail after FP32 roundoff.
 Tensor draw(const Tensor& weights, const Tensor& uniform) {
-    auto cdf = weights.cumsum(-1);
+    auto cdf = vocabulary_cdf(weights);
     auto mass = cdf.select(-1, weights.size(-1) - 1);
     at::_assert_async(((mass > 0) & at::isfinite(mass)).all(), "Empty sampling distribution");
     auto coin = at::minimum(uniform * mass, at::nextafter(mass, at::zeros_like(mass)));
@@ -315,7 +340,7 @@ Tensor target_distribution(const Tensor& logits) {
     if (radix && logits.is_cuda()) return nucleus::distribution(logits);
     auto probs = logits.to(at::kFloat).softmax(-1);
     auto sorted = std::get<0>(probs.sort(-1, true));
-    auto index = (sorted.cumsum(-1) < 0.95).sum(-1, true).clamp_max_(logits.size(-1) - 1);
+    auto index = (vocabulary_cdf(sorted) < 0.95).sum(-1, true).clamp_max_(logits.size(-1) - 1);
     auto cutoff = sorted.gather(-1, index);
     probs.masked_fill_(probs < cutoff, 0);
     return probs.div_(probs.sum(-1, true));

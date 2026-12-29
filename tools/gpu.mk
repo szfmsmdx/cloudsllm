@@ -8,6 +8,13 @@ TORCH ?= $(SITE)/torch
 NCCL ?= $(SITE)/nvidia/nccl
 ARCH ?= sm_103a
 OUT ?= build/gpu
+# Keep the experimental BF16 Q-A normalization in a separate build tree.
+ifeq ($(QA_RMS),1)
+override OUT := $(OUT)/qa-rms
+endif
+ifeq ($(SHORTLIST_TOPK),1)
+override OUT := $(OUT)/shortlist
+endif
 ifeq ($(FLASHINFER),1)
 override OUT := $(OUT)/flashinfer
 endif
@@ -19,6 +26,12 @@ LINK := -L$(TORCH)/lib -L$(NCCL)/lib -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH)/li
 OBJECTS := $(addprefix $(OUT)/,weights.o draft.o checkpoint.o distributed_draft.o verify.o experts.o reduce.o reduce_aten.o kda.o kda_prefill.o moe.o ops.o dcp.o compact_attention.o stage.o select.o nucleus.o nucleus_aten.o paged.o network.o scheduler.o timing.o server.o bindings.o)
 $(OUT)/_cloudsllm.so: $(OBJECTS)
 	$(CXX) -shared -fopenmp $^ $(LINK) -o $@
+ifeq ($(QA_RMS),1)
+$(OUT)/ops.o: COMMON += -DCLOUDSLLM_QA_RMS
+endif
+ifeq ($(SHORTLIST_TOPK),1)
+$(OUT)/select.o: COMMON += -DCLOUDSLLM_SHORTLIST_TOPK
+endif
 $(OUT)/%.o: src/%.cpp
 	@mkdir -p $(OUT)
 	$(CXX) $(HOST) -MMD -MP -c $< -o $@
