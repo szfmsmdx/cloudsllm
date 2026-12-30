@@ -124,9 +124,95 @@ static void pair7() {
     assert(blocks==39 && verifies==312 && body.remaining()==4096);
 }
 
+static void wide_gap7() {
+    using namespace cloudsllm::schedule;
+    const auto policy=Overlap::sustained;
+    const auto large=LongPrefill::large;
+    assert(!PairWindow::supported(policy,4,true)); // WIDE_GAP7 wins over PAIR7
+    Pending body{0,327784};
+    auto high=[&](int b=40,int queued=0,bool started=true,int singles=0,int waiting=1,bool idle=true) {
+        return wide_gap(policy,b,singles,waiting,queued,started,idle,body);
+    };
+    assert(!high(11) && !high(0));
+    for (auto p:{Overlap::off,Overlap::balanced,Overlap::throughput})
+        assert(!wide_gap(p,40,0,1,1,false,true,body));
+    for (int b:{12,20,23,24,29,30,40,47}) {
+        assert(high(b,1,false) && high(b)); // first dispatch and resumed
+        assert(gap(b,48,4,!high(b))==(b<24 ? 2 : 4)); // no drain extension
+        assert(!widen(policy,true,b,48)); // unchanged default policy
+    }
+    assert(!high(40,2,false) && !high(40,0,false)); // only self may be queued
+    assert(!high(40,1) && !no_backlog(1,true)); // arrival right before dispatch
+    assert(!high(40,0,true,1) && !high(40,0,true,0,2));
+    assert(!high(40,0,true,0,1,false)); // pending credit
+    // Even a backlog small enough to fit a future refill forbids this path.
+    assert(!pressure(policy,1,40,7,true,true) && !high(40,1));
+    auto width=[&](int budget=16384) {
+        return make_plan(std::span(&body,1),budget,40,large,high()).steps;
+    };
+    assert(width()==16384 && width(8192)==8192);
+    body={0,8192};
+    assert(!high() && width()==4096); // final 256 tokens are a separate tail
+    body={0,8193};
+    assert(high() && width()==8192);
+    body={0,107};
+    assert(!high(40,1,false) && width()==107);
+    body={507904,600000};
+    assert(width()==16384);
+    body.start+=256;
+    assert(width()==8192);
+    body.start=516096;
+    assert(high() && width()==8192);
+    body.start+=256;
+    assert(!high() && width()==2048);
+    body={0,327784};
+    int passes=0;
+    for (int i=0;i<20;++i) {
+        assert(high(40,int(!i),i!=0));
+        passes+=gap(40,48,4);
+        body.start+=width();
+    }
+    assert(passes==80 && !high() && body.tail() && width()==104);
+}
+
 static void burst7() {
     using namespace cloudsllm::schedule;
     BurstWindow w;
+    // flow7-e: the first verification starts with only part of the
+    // group admitted. The other rows are present before dispatch.
+    for (int initial : {23,25}) {
+        std::vector<Pending> staged(19,{0,102});
+        staged.resize(initial,{0,107});
+        int filled=initial;
+        auto extra=w.topup(staged.size(),filled,39,40,47-initial);
+        assert(int(extra)==39-initial);
+        staged.resize(staged.size()+extra,{0,107});
+        filled+=int(extra);
+        auto first=make_plan(staged,16384,40);
+        assert(first.final && first.rows.size()==19 && first.steps==102);
+        w.committed(staged,first,filled,40,16384);
+        auto tail=std::span(staged).subspan(19);
+        assert(!w.topup(tail.size(),filled,39,40,8)); // not a first rectangle
+        assert(w.take(tail.size(),40,20,true));
+        auto second=make_plan(tail,16384,40);
+        assert(second.final && second.rows.size()==20 && second.steps==107);
+        assert(!w.take(tail.size(),40,20,true));
+    }
+    assert(!w.topup(15,15,39,40,32)); // too few admitted
+    assert(!w.topup(19,19,24,40,28)); // original 1+24
+    assert(!w.topup(23,23,23,40,24)); // no additional arrivals
+    assert(!w.topup(22,23,38,40,25)); // cancellation
+    assert(!w.topup(23,23,39,40,0));  // no slot
+    assert(!w.topup(23,23,39,23,24)); // full batch
+    assert(w.topup(23,23,39,40,12)==12);
+    assert(w.topup(23,23,45,40,24)==17);
+    assert(w.topup(16,16,32,32,16)==16);
+    // A blocked head leaves only a partial group, never a borrowed
+    // second prefill while there are still queued arrivals.
+    std::vector<Pending> blocked(19,{0,102});
+    blocked.resize(36,{0,107});
+    w.committed(blocked,make_plan(blocked,16384,40),36,37,16384);
+    assert(!w.take(17,37,20,true));
     // flow7-c: one existing decoder, 19 fresh 102-token and 20 fresh
     // 107-token prompts admitted together; no new requests needed.
     std::vector<Pending> group(19,{0,102});
@@ -180,6 +266,7 @@ int main() {
     using namespace cloudsllm::schedule;
     tail7();
     pair7();
+    wide_gap7();
     burst7();
     assert(gap(0,48,4)==0 && gap(1,48,4)==1 && gap(12,48,4)==2 && gap(47,48,4)==4);
     assert(gap(0,48,4,true)==0 && gap(1,48,4,true)==4 && gap(3,48,2,true)==2);

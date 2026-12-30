@@ -79,6 +79,18 @@ constexpr int shared_budget(Overlap policy,int budget,bool shared) {
     return shared && policy==Overlap::balanced ? std::min(budget,8192) : budget;
 }
 
+// An admitted body counts as queued until its first dispatch. Never
+// discount any other request, even one that fits the next refill.
+constexpr bool no_backlog(std::size_t queued,bool started) {
+    return queued==std::size_t(!started);
+}
+inline bool wide_gap(Overlap policy,int decoders,int singles,int waiting,std::size_t queued,
+                     bool started,bool idle,Pending body) {
+    return policy==Overlap::sustained && decoders>=12 && idle &&
+           competing(policy,decoders,singles,waiting,body.tail(),!no_backlog(queued,started)) &&
+           body.remaining()>=8192 && body.start+8192<=524288;
+}
+
 // A FIFO admission (LAST6) or a nearly complete short output (TAIL7) can
 // move one verification pass before a wide body. Both use the same credit:
 // spend it on the very next waiting tail, never between two body chunks.
@@ -135,8 +147,9 @@ class PairWindow {
 public:
     static constexpr int interval=8;
     static constexpr int steps=8192;
-    static constexpr bool supported(Overlap policy,int ceiling) {
-        return policy==Overlap::sustained && ceiling==4;
+    static constexpr bool supported(Overlap policy,int ceiling,bool regular_gap=false) {
+        // WIDE_GAP7 takes precedence: never trade a wider block for more waits.
+        return !regular_gap && policy==Overlap::sustained && ceiling==4;
     }
     constexpr void committed(int count,bool paired) {
         armed_=count==4096 || (paired && count==steps);
@@ -198,6 +211,15 @@ class BurstWindow {
     std::size_t pending_=0,active_=0;
 public:
     static constexpr std::size_t minimum=16;
+    // Admissions can precede a decode interval. At the first dispatch
+    // only, include short arrivals already queued during that interval.
+    // queued includes the unstarted group; never wait for missing rows.
+    static constexpr std::size_t topup(std::size_t pending,int filled,std::size_t queued,
+                                       std::size_t batch,std::size_t slots) {
+        if (pending<minimum || int(pending)!=filled || pending>=batch || queued<=pending) return 0;
+        const auto extra=std::min({queued-pending,batch-pending,slots});
+        return pending+extra>=2*minimum ? extra : 0;
+    }
     void committed(std::span<const Pending> group,const Plan& first,int filled,
                    std::size_t active,int budget) {
         pending_=0;

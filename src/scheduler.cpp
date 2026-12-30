@@ -252,7 +252,8 @@ class Scheduler {
         ? schedule::overlap(option("CLOUDSLLM_OVERLAP5")) : schedule::Overlap::off;
     const bool late_=overlap_==schedule::Overlap::sustained && option("CLOUDSLLM_LAST6")=="1";
     const bool pull_=late_ && option("CLOUDSLLM_TAIL7")=="1";
-    const bool pair_=schedule::PairWindow::supported(overlap_,cfg_.decode_interval) &&
+    const bool wide_gap7_=overlap_==schedule::Overlap::sustained && option("CLOUDSLLM_WIDE_GAP7")=="1";
+    const bool pair_=schedule::PairWindow::supported(overlap_,cfg_.decode_interval,wide_gap7_) &&
         option("CLOUDSLLM_PAIR7")=="1";
     schedule::PairWindow window_;
     const bool burst7_=overlap_==schedule::Overlap::sustained && option("CLOUDSLLM_BURST7")=="1";
@@ -360,9 +361,7 @@ class Scheduler {
         return schedule::pressure(overlap_,stats_->queued.load(),cfg_.prefill_batch,free_.size(),
                                   replenished_,body.started);
     }
-    bool last_call(int steps) {
-        if (!last_.available(steps,replenished_,cfg_.prefill_batch,int(active_.size())-1,
-                             cfg_.max_active) || free_.empty() || !stats_->queued.load()) return false;
+    bool admit_short() {
         // Only inspect the head. If long or temporarily out of page budget it
         // stays in head_ for the next ordinary admission. Never wait for work.
         if (!head_) head_=listener_.take(false);
@@ -371,13 +370,32 @@ class Scheduler {
         admit();
         if (active_.size()==before) return false;
         ++replenished_;
+        return true;
+    }
+    bool last_call(int steps) {
+        if (!last_.available(steps,replenished_,cfg_.prefill_batch,int(active_.size())-1,
+                             cfg_.max_active) || free_.empty() || !stats_->queued.load()) return false;
+        if (!admit_short()) return false;
         last_.join();
         return true;
+    }
+    int fill_burst(std::vector<Task*>& waiting) {
+        const auto limit=schedule::BurstWindow::topup(waiting.size(),replenished_,
+            stats_->queued.load(),cfg_.prefill_batch,free_.size());
+        if (!limit) return 0;
+        for (const auto& t:active_) {
+            if (!schedule::LastCall::short_prompt(t.client->input.prompt.size()) ||
+                (t.anchor<0 && (t.started || t.sequence.committed_tokens()))) return 0;
+        }
+        const auto before=waiting.size();
+        while (waiting.size()-before<limit && admit_short())
+            waiting.push_back(&active_.back());
+        return int(waiting.size()-before);
     }
     // False means TAIL7 moved a verification here. Do not commit any
     // prefill work: the next iteration must recheck cancellation and load.
     bool try_prefill(std::vector<Task*>& waiting,bool shared,int singles,int gap,int finishing,bool paired,
-                     int skipped) {
+                     int skipped,bool high,int topped) {
         std::vector<schedule::Pending> info;
         for (auto* row : waiting) {
             info.push_back({int(row->sequence.committed_tokens()),int(row->client->input.prompt.size())});
@@ -389,8 +407,11 @@ class Scheduler {
         // Check arrivals again at dispatch, even if sustained would allow
         // a small queue to wait through a wide body.
         paired=paired && !stats_->queued.load();
+        high=high && schedule::no_backlog(stats_->queued.load(),waiting.front()->started);
         if (paired) budget=schedule::PairWindow::steps;
-        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow || paired);
+        // The high-B path changes width only. Do not enable LAST6/TAIL7
+        // borrowing here; allow remains the original low-B policy.
+        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow || paired || high);
         bool joined=late_ && allow && !plan.final && waiting.size()==1 && last_call(plan.steps);
         if (joined) {
             auto& task=active_.back();
@@ -425,7 +446,8 @@ class Scheduler {
                                                   filled,waiting.front()->started)
                 <<" gap="<<gap<<" rounds="<<rounds_<<" filled="<<filled<<" late="<<joined
                 <<" finishing="<<finishing<<" eligible="<<eligible<<" credit="<<last_.credit()
-                <<" paired="<<paired<<" burst7="<<(skipped>0)<<" skipped="<<skipped<<"\n";
+                <<" paired="<<paired<<" burst7="<<(skipped>0)<<" skipped="<<skipped
+                <<" wide_gap7="<<(high && count>=8192)<<" topup7="<<topped<<"\n";
             std::cerr<<line.str();
         }
         if (option("CLOUDSLLM_PLAN4_LOG")=="1") {
@@ -563,7 +585,16 @@ public:
                 if (pending.size()>previous) replenished_=int(pending.size()-previous);
             }
             int n=verify.size()+single.size();
-            const bool near_finish=drain_ && n && single.empty() && pending.size()==1 &&
+            // Recompute the body's tail after admission. The earlier tail
+            // flag describes only the group that preceded this refill.
+            bool high=false;
+            if (wide_gap7_ && n>=12 && pending.size()==1) {
+                const auto* body=pending.front();
+                high=schedule::wide_gap(overlap_,n,int(single.size()),int(pending.size()),
+                    stats_->queued.load(),body->started,last_.idle(),
+                    {int(body->sequence.committed_tokens()),int(body->client->input.prompt.size())});
+            }
+            const bool near_finish=drain_ && !high && n && single.empty() && pending.size()==1 &&
                 !tail && !stats_->queued.load() && std::all_of(verify.begin(),verify.end(),[&](Task* r) {
                     return r->client->output.remaining()<=Word(cfg_.decode_interval*block);
                 });
@@ -578,6 +609,12 @@ public:
                     last_.idle(),{int(body->sequence.committed_tokens()),int(body->client->input.prompt.size())});
                 if (paired) gap=schedule::PairWindow::interval;
             }
+            // Only extend the first fresh group when its prefill is due,
+            // before LAST6 can consume a credit. No extra decode or refill.
+            int topped=0;
+            if (burst7_ && pending.size()>=schedule::BurstWindow::minimum && !follow &&
+                single.empty() && last_.idle() && rounds_>=gap)
+                topped=fill_burst(pending);
             if (late_) {
                 bool ready=last_.credit() && single.empty() &&
                     std::any_of(pending.begin(),pending.end(),[](Task* t) {
@@ -599,7 +636,7 @@ public:
             bool pulled=false;
             if (!pending.empty() && rounds_>=gap) {
                 if (try_prefill(pending,schedule::widen(overlap_,shared,n,cfg_.max_active),
-                                int(single.size()),gap,finishing,paired,skipped)) {
+                                int(single.size()),gap,finishing,paired,skipped,high,topped)) {
                     rounds_=0;
                     continue;
                 }
