@@ -162,14 +162,23 @@ public:
     }
 };
 
+enum class PrefillOrder { grouped, fifo };
+
 // Select a rectangular slice of real prompt tokens. Never advance any row
 // over padding, a snapshot boundary or the end of its own prompt.
 inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
-                      LongPrefill mode=LongPrefill::conservative,bool wide_alone=false) {
+                      LongPrefill mode=LongPrefill::conservative,bool wide_alone=false,
+                      PrefillOrder order=PrefillOrder::grouped) {
     if (tasks.empty() || budget<1 || budget>16384 || max_rows<1 || max_rows>48)
         throw std::invalid_argument("Invalid prefill limits");
     for (auto p:tasks) if (p.start<0 || p.length<=p.start || p.length>(1<<20))
         throw std::invalid_argument("Invalid prefill state");
+    // FIFO is a control for the cost of splitting the token budget between
+    // prompts. Keep checkpoint boundaries and long-context limits unchanged.
+    if (order==PrefillOrder::fifo) {
+        tasks=tasks.first(1);
+        wide_alone=true;
+    }
     // Finishing an already processed prompt first reduces time to first token.
     auto first=std::find_if(tasks.begin(),tasks.end(),[](auto p){return p.tail();});
     const auto base=first==tasks.end()?tasks.front():*first;

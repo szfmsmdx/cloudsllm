@@ -262,8 +262,35 @@ static void burst7() {
     assert(!w.take(20,40,20,true)); // small first group
 }
 
+static void fifo7() {
+    using namespace cloudsllm::schedule;
+    const auto large=LongPrefill::large;
+    std::vector<Pending> pending{{0,52001},{0,32},{0,18001},{524288,634437}};
+    auto ordinary=make_plan(pending,16384,40,large);
+    assert(ordinary.final && ordinary.rows.front()==1);
+    auto head=make_plan(pending,16384,40,large,false,PrefillOrder::fifo);
+    assert(!head.final && head.steps==16384 && head.rows.size()==1 && head.rows.front()==0);
+    int consumed=0;
+    while (!pending.empty()) {
+        auto p=make_plan(pending,16384,40,large,false,PrefillOrder::fifo);
+        auto& row=pending.front();
+        assert(p.rows.size()==1 && p.rows.front()==0 && p.steps>0 && p.steps<=row.remaining());
+        if (row.start>=524288) assert(p.steps<=2048);
+        if (p.steps>=8192) assert(row.start+p.steps<=524288);
+        row.start+=p.steps;
+        consumed+=p.steps;
+        assert(p.final==(row.start==row.length));
+        if (p.final) pending.erase(pending.begin());
+    }
+    assert(consumed==52001+32+18001+634437-524288);
+    pending={{0,32768},{0,32768}};
+    auto limited=make_plan(pending,4096,40,large,false,PrefillOrder::fifo);
+    assert(limited.steps==4096 && !limited.final);
+}
+
 int main() {
     using namespace cloudsllm::schedule;
+    fifo7();
     tail7();
     pair7();
     wide_gap7();

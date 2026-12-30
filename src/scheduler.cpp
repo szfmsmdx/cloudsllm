@@ -245,6 +245,7 @@ class Scheduler {
     const bool refill_=option("CLOUDSLLM_REFILL")=="1";
     int replenished_=0;
     const bool wide_=option("CLOUDSLLM_WIDE4")=="1";
+    const bool fifo_=wide_ && option("CLOUDSLLM_FIFO7")=="1";
     const bool drain_=wide_ && cfg_.prefill_chunk>=8192 &&
         long_prefill_==schedule::LongPrefill::large && option("CLOUDSLLM_DRAIN4")=="1";
     const schedule::Overlap overlap_=wide_ && refill_ && cfg_.prefill_chunk>=8192 &&
@@ -411,7 +412,11 @@ class Scheduler {
         if (paired) budget=schedule::PairWindow::steps;
         // The high-B path changes width only. Do not enable LAST6/TAIL7
         // borrowing here; allow remains the original low-B policy.
-        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow || paired || high);
+        // Change only pure prefill. When a decoder is active the normal
+        // sharing and bounded decode-gap policy still governs every call.
+        const bool fifo=fifo_ && active_.size()==waiting.size();
+        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow || paired || high,
+                                      fifo ? schedule::PrefillOrder::fifo : schedule::PrefillOrder::grouped);
         bool joined=late_ && allow && !plan.final && waiting.size()==1 && last_call(plan.steps);
         if (joined) {
             auto& task=active_.back();
@@ -447,7 +452,7 @@ class Scheduler {
                 <<" gap="<<gap<<" rounds="<<rounds_<<" filled="<<filled<<" late="<<joined
                 <<" finishing="<<finishing<<" eligible="<<eligible<<" credit="<<last_.credit()
                 <<" paired="<<paired<<" burst7="<<(skipped>0)<<" skipped="<<skipped
-                <<" wide_gap7="<<(high && count>=8192)<<" topup7="<<topped<<"\n";
+                <<" wide_gap7="<<(high && count>=8192)<<" topup7="<<topped<<" fifo7="<<fifo<<"\n";
             std::cerr<<line.str();
         }
         if (option("CLOUDSLLM_PLAN4_LOG")=="1") {
