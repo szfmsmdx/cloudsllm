@@ -27,8 +27,14 @@ cudaError_t score(Layout map, const bf* q, const bf* weights, const bf* index,
                   float* scores, cudaStream_t stream);
 cudaError_t score_tiled(Layout map, const bf* q, const bf* weights, const bf* index,
                         float* scores, cudaStream_t stream);
+// Only for bounded push + radix. Scores outside the sent prefix are undefined.
+cudaError_t score_trim7(Layout map,const bf* q,const bf* weights,const bf* index,
+                        float* scores,cudaStream_t stream);
 // top indices encoded as (peer * local_span + position / 8), or -1 when masked.
 // Unpack selected rows for this rank's contiguous query slice.
 cudaError_t gather(Layout map, Peers peers, const int64_t* selected, int count,
                    int first, int n, bf* out, cudaStream_t stream);
+// Gather this rank's verification queries in cyclic order: rank + 8*i.
+cudaError_t gather_stripe7(Layout map,Peers peers,const int64_t* selected,int n,
+                           bf* out,cudaStream_t stream);
 } // namespace cloudsllm::dcp

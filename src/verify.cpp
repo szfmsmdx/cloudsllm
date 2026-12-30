@@ -7,6 +7,8 @@
 #include <c10/cuda/CUDAStream.h>
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 #include <iostream>
 #include <map>
 #include <optional>
@@ -43,6 +45,12 @@ struct Verify::Impl {
     Draft* draft;
     Parallel& group;
     int limit;
+    // Keep the graph budget for large verification batches. In particular,
+    // a low-batch warm-up must not steal a slot from the sustained load.
+    const bool high_only=[] {
+        const char* value=std::getenv("CLOUDSLLM_HIGH_GRAPH7");
+        return value && std::string_view(value)=="1";
+    }();
     std::optional<DistributedDraft> dp;
     std::map<Shape,int> visits;
     std::map<Shape,Replay> cached;
@@ -103,7 +111,8 @@ Tensor Verify::run(const Tensor& slots,const Tensor& lengths,const Tensor& pages
     TORCH_CHECK(b>=1 && b<=48 && span>0 && span<=1048576 && anchor.numel()==b &&
                 anchor.scalar_type()==at::kLong && uniforms.scalar_type()==at::kFloat &&
                 uniforms.sizes()==at::IntArrayRef({b,9}) && pages.size(1)==(span+63)/64);
-    if (!m.limit) return m.step(slots,lengths,pages,anchor,span,uniforms);
+    if (!m.limit || (m.high_only && b<30))
+        return m.step(slots,lengths,pages,anchor,span,uniforms);
     Shape shape{b,bucket(span)};
     auto found=m.cached.find(shape);
     if (found==m.cached.end()) {

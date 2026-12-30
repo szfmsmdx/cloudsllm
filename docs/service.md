@@ -64,7 +64,7 @@ torchrun --standalone --nproc-per-node=8 tools/serve.py \
 
 当前是文本推理原型。默认将 KV 和检查点存于 GPU，可按下节设置主机缓存。预填按请求组分块执行，长队列可能增加等待。第一次请求可能触发 JIT。联调应单独记录首次请求、缓存命中请求、短并发和长输入，保留实际响应的 token 计数、失败和取消记录。
 
-在正式回放前重启服务并使用全新输出路径。通过 `tools/plan.py replay --engine cloudsllm --out "$RUN/profile"` 查看完整 AgentX 命令。服务计数覆盖整个进程生命周期，不能直接用于单独正式阶段的计分。只有两端都有同机真实接受、同一负载的完整正式记录，才能比较每卡吞吐。
+在正式回放前重启服务并使用全新输出路径。通过 `python3 tools/plan.py client --engine cloudsllm --out "$RUN/profile"` 查看完整 AgentX 命令。服务计数覆盖整个进程生命周期，不能直接用于单独正式阶段的计分。只有两端都有同机真实接受、同一负载的完整正式记录，才能比较每卡吞吐。
 
 ## 可选调度与计算路径
 

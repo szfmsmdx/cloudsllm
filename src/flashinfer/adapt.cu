@@ -242,6 +242,11 @@ static int front(const float* x, int stride, FiRun* a, bool wide4) {
     int m=a->tokens;
     int slot=m==5 ? 0 : m==40 ? 1 : m==120 ? 2 : m==240 ? 3 :
              m==2048 ? 4 : m==4096 ? 5 : wide4 ? (m==8192 ? 6 : 7) : -1;
+    // Extend schedule 17 only for explicitly tested rows. Keep the
+    // original MX3 switch, alignment checks, and byte-level shadow below.
+    constexpr int first7=150, last7=215, step7=5, slots7=(last7-first7)/step7+1;
+    if(m>=first7 && m<=last7 && (m-first7)%step7==0 && enabled("CLOUDSLLM_MX7"))
+        slot=8+(m-first7)/step7;
     if(slot>=0 && !(stride%8) && !(uintptr_t(x)&31) &&
        !(uintptr_t(a->xq)&(m<=240?7:15)) && enabled("CLOUDSLLM_MX3")) {
         auto q=static_cast<uint8_t*>(a->xq), s=static_cast<uint8_t*>(a->xs);
@@ -255,14 +260,14 @@ static int front(const float* x, int stride, FiRun* a, bool wide4) {
             if(rc!=cudaSuccess)return int(rc);
         }
         // FI has a single serial stream per rank. 92 is one full MoE pass.
-        static thread_local unsigned hit[2][8]{};
+        static thread_local unsigned hit[2][8+slots7]{};
         auto count=++hit[int(audit)][slot];
         if(count==1 || (audit && (count==92 || count==93))) {
             int device=-1;
             rc=cudaGetDevice(&device);
             if(rc!=cudaSuccess)return int(rc);
-            std::fprintf(stderr,"[mx3] device=%d M=%d mode=%d stride=%d shadow=%d count=%u\n",
-                         device,m,m<=240?17:m==2048?22:29,stride,int(audit),count);
+            std::fprintf(stderr,"[%s] device=%d M=%d mode=%d stride=%d shadow=%d count=%u\n",
+                         slot<8?"mx3":"mx7",device,m,m<=240?17:m==2048?22:29,stride,int(audit),count);
         }
         return int(cudaSuccess);
     }

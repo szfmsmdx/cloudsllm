@@ -24,13 +24,14 @@ struct Experts {
     bool fp32_latent() const;
     at::Tensor forward_fp32(const Parallel& group, const at::Tensor& normed,
                             const at::Tensor& projection, bool wide4=false,
-                            const at::Tensor& routed_slot={}, front6::Lane lane={}) const;
+                            const at::Tensor& routed_slot={}, front6::Lane lane={},
+                            bool verify5=false) const;
 #endif
     // Local FP32 [T,3584], except that a wide K31 FI call may finalize
     // directly to the caller's BF16 [T,3584] NVLS slot and return its view.
     at::Tensor forward(const Parallel& group, const at::Tensor& normed, const at::Tensor& latent,
                        bool wide4=false, const at::Tensor& routed_slot={},
-                       const at::Tensor& mx_scales={}) const;
+                       const at::Tensor& mx_scales={}, bool verify5=false) const;
 
 private:
     enum class Layout { original, tiled, panel, prefill };

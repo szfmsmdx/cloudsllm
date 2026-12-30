@@ -1,4 +1,4 @@
-// K3.1 prefill. Use precise expf and FP32 division, not --use_fast_math.
+// K3.1 router. Use precise expf and FP32 division, not --use_fast_math.
 // For ties the mode-8 specialization restores the order observed for ATen
 // sorted topk on this build; qualify again after changing PyTorch or CUDA.
 #include "router3.hpp"
@@ -199,7 +199,7 @@ __global__ void two_pass(const float* logits,const float* bias,float* weights,
 
 extern "C" cudaError_t cloudsllm_router3(int rows, const float* logits,
     const float* bias, float* weights, std::int64_t* ids, cudaStream_t stream) {
-    if ((rows != 512 && rows != 1024 && rows != 2048 && rows != 4096) ||
+    if ((!router7_rows(rows) && rows != 512 && rows != 1024 && rows != 2048 && rows != 4096) ||
         !logits || !bias || !weights || !ids ||
         ((std::uintptr_t(logits) | std::uintptr_t(bias)) & 15))
         return cudaErrorInvalidValue;

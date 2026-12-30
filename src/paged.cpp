@@ -3,6 +3,7 @@
 #include "cloudsllm/residual3.cuh"
 #include "dcp_local4.cuh"
 #include "cloudsllm/select.cuh"
+#include "cloudsllm/stripe7.hpp"
 #include "cloudsllm/stage.cuh"
 #include "cloudsllm/compact_attention.cuh"
 #include "index3.cuh"
@@ -518,7 +519,8 @@ Retriever::Retriever(const Weights& w, int layer, int number) : number_(number) 
 }
 
 Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& lengths,
-                      int span, const Tensor& x, const Tensor& qa, const Tensor& kv) const {
+                      int span, const Tensor& x, const Tensor& qa, const Tensor& kv,
+                      bool verify5) const {
     auto& p = pool.data();
     int rank = p.group->rank();
     int rows = x.size(0), b = lengths.numel(), n = (rows+ranks-1)/ranks;
@@ -543,6 +545,7 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
         p.group->storage3().numel()==r3::buffer_elems(r3::wide_rows);
     const bool wide_local=local_slot && wide_rows;
     bool kv_ready=false;
+    bool striped=false;
     Tensor ids;
     [[maybe_unused]] bool prefix_ids=false;
     if (span<=top_k) {
@@ -574,18 +577,34 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
         auto scores=at::empty({ranks,n,m.local_span},x.options().dtype(at::kFloat));
         auto q=at::mm(qa,wq_.t());
         auto weights=at::mm(x,mix_.t());
-        auto scorer=p.tiled?dcp::score_tiled:dcp::score;
+        // Only bounded push + radix agree on the exact prefix to send.
+        // A trimmed buffer must never reach the dense all-to-all fallback.
+        const bool pushed=p.push && scores.nbytes()<=p.inbox_bytes;
+        const bool eligible=stripe7::eligible(verify5,b,m.steps,span,p.tiled,pushed);
+        striped=eligible && enabled3("CLOUDSLLM_STRIPE7");
+        const bool trim=eligible && enabled3("CLOUDSLLM_TRIM7");
+        if (!number_ && !rank && (trim || striped)) {
+            static thread_local unsigned seen=0;
+            const unsigned bit=1u<<(int(trim)*2+int(striped));
+            if (!(seen&bit)) {
+                seen|=bit;
+                std::fprintf(stderr,"[dcp7] B=%d T=5 span=%d stripe=%d trim=%d\n",
+                             b,span,int(striped),int(trim));
+            }
+        }
+        auto scorer=trim?dcp::score_trim7:p.tiled?dcp::score_tiled:dcp::score;
         C10_CUDA_CHECK(scorer(m,raw(q),raw(weights),index,scores.data_ptr<float>(),current()));
         timing::mark(timing::Stage::index);
         Tensor global;
         const float* candidates=nullptr;
-        if (p.push && scores.nbytes()<=p.inbox_bytes) {
+        if (pushed) {
             if (timing::active && !number_) timing::sample_bounds(lengths);
             ScorePeers recipients{};
             size_t base=size_t(p.layers)*p.rows*kv_dim;
             for (int i=0;i<ranks;++i)
                 recipients.data[i]=reinterpret_cast<float*>(p.peers[i]+base);
-            C10_CUDA_CHECK(cloudsllm_push_scores(m,scores.const_data_ptr<float>(),recipients,current()));
+            auto push=striped?dcp::push_stripe7:cloudsllm_push_scores;
+            C10_CUDA_CHECK(push(m,scores.const_data_ptr<float>(),recipients,current()));
             auto gate=at::ones({1},pages.options());
             p.group->reduce(gate);
             candidates=recipients.data[rank];
@@ -600,8 +619,8 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
             TORCH_CHECK(bytes>0);
             auto work=at::empty({int64_t(bytes)},pages.options().dtype(at::kByte));
             ids=at::empty({n,count},pages.options().dtype(at::kLong));
-            C10_CUDA_CHECK(cloudsllm_select_rows(m,candidates,n,
-                           ids.data_ptr<int64_t>(),work.data_ptr(),bytes,current()));
+            auto select=striped?dcp::select_stripe7:cloudsllm_select_rows;
+            C10_CUDA_CHECK(select(m,candidates,n,ids.data_ptr<int64_t>(),work.data_ptr(),bytes,current()));
         } else {
             auto transposed=global.transpose(0,1).contiguous().view({n,-1});
             global=Tensor();
@@ -642,7 +661,14 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
     // Multiply q_nope by Wk before reading compact keys. The 64 unrotated
     // channels stay in the dot product; softmax still uses sqrt(192).
     Tensor query_input;
-    if (first+n <= rows) query_input = qa.narrow(0,first,n);
+    if (striped) {
+        auto part=qa.slice(0,rank,rows,ranks);
+        if (part.size(0)==n) query_input=part.contiguous();
+        else {
+            query_input=at::zeros({n,qa.size(1)},qa.options());
+            query_input.narrow(0,0,part.size(0)).copy_(part);
+        }
+    } else if (first+n <= rows) query_input = qa.narrow(0,first,n);
     else {
         query_input = at::zeros({n,qa.size(1)},qa.options());
         if (first < rows) query_input.narrow(0,0,rows-first).copy_(qa.narrow(0,first,rows-first));
@@ -683,6 +709,9 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
             C10_CUDA_CHECK(dcp::dcp4_gather(m,static_cast<const uint8_t*>(p.group->stage3()),
                 positions,count,first+start,tile,raw(selected),check4?raw(ref):nullptr,
                 check4?mismatch.data_ptr<int>():nullptr,current()));
+        } else if (striped) {
+            // B<=48 implies n<=30; there is no second attention tile.
+            C10_CUDA_CHECK(dcp::gather_stripe7(m,readers,positions,tile,raw(selected),current()));
         } else {
             C10_CUDA_CHECK(dcp::gather(m,readers,positions,count,first+start,tile,
                                        raw(selected),current()));
@@ -726,7 +755,11 @@ Tensor Retriever::run(const PagedPool& pool, const Tensor& pages, const Tensor& 
     auto result=at::bmm(context.transpose(0,1),values_).view({ranks,12,n,128})
                     .transpose(1,2).contiguous();
     timing::mark(timing::Stage::attention);
-    auto output=p.group->exchange(result).view({n*ranks,12*128}).narrow(0,0,rows);
+    auto received=p.group->exchange(result);
+    // All-to-all returns [query owner,local query,head,dim]. Undo the
+    // cyclic assignment before applying the gate in original row order.
+    if (striped) received=received.transpose(0,1).contiguous();
+    auto output=received.view({n*ranks,12*128}).narrow(0,0,rows);
     timing::mark(timing::Stage::gather);
     return output;
 }

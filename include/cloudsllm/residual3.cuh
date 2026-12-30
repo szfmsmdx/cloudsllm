@@ -27,4 +27,9 @@ cudaError_t finish(Arena a,const bf* shard,const bf* prefix,int rows,int rank,cu
 // With add!=nullptr the new last input is BF16(previous + add); store
 // it to updated while mixing (distinct storage, reused by the FFN).
 cudaError_t mix(ops::Mix inputs,int rows,const bf* add,bf* updated,cudaStream_t stream);
+
+// Decode-only AttnRes (2..9 inputs, 150..240 rows in multiples of five).
+// Receives an already updated prefix. Same FP32 query, BF16 pre-norm
+// rounding and optional tap semantics as ops::mix_norm.
+cudaError_t post7(ops::Mix inputs,int rows,cudaStream_t stream);
 }  // namespace cloudsllm::residual3

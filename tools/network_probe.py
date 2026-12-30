@@ -22,7 +22,9 @@ def _arena_mib():
         "SCORE5", "SCORE5_AUDIT", "LOCAL_KV4", "LOCAL_KV4_AUDIT", "KV6", "KV6_AUDIT",
         "MLA4", "MLA4_SMALL", "MLA4_PACK", "MLA4_AUDIT",
         "TENSOR_GATE", "ROUTER3", "ROUTER3_AUDIT", "GATE4", "GATE4_AUDIT",
-        "LATENT4", "LATENT4_AUDIT", "MX3", "MX3_SHADOW",
+        "ROUTER7", "ROUTER7_AUDIT", "DECODE7", "DECODE7_AUDIT", "POST7", "ENTRY7",
+        "STRIPE7", "TRIM7", "HIGH_GRAPH7", "GATE7", "ROUTER_TC7",
+        "LATENT4", "LATENT4_AUDIT", "MX3", "MX3_SHADOW", "MX7",
         "TILED_INDEX", "RADIX_TOPK", "PUSH_SCORES", "RADIX_TOPP", "STABLE_CDF",
     )
     modes = {key: os.getenv("CLOUDSLLM_" + key, "0") for key in flags}
@@ -39,9 +41,10 @@ def _arena_mib():
     wide = modes["WIDE4"] == "1"
     index = modes["INDEX3"] == "1" and modes["INDEX3_NCCL"] != "1"
     local_kv = wide and modes["LOCAL_KV4"] == "1"
-    if modes["TAIL3"] == "1" or index or local_kv:
-        return 560 if wide else 140
-    return 0
+    required = modes["TAIL3"] == "1" or index or local_kv
+    if required or modes["DECODE7"] == "1" or modes["GATE7"] == "1":
+        return (560 if wide else 140), required
+    return 0, False
 
 
 def rendezvous():
@@ -50,7 +53,7 @@ def rendezvous():
         raise ValueError("Expected 8 local torchrun ranks")
     torch.cuda.set_device(rank)
     dist.init_process_group("gloo")
-    data_mib = _arena_mib()
+    data_mib, required = _arena_mib()
     if os.getenv("CLOUDSLLM_KDA3") == "2":
         if __package__:
             from . import kda_init3
@@ -77,6 +80,8 @@ def rendezvous():
         count = torch.tensor(int(ready), dtype=torch.int32, device="cpu")
         dist.all_reduce(count)
         if count.item() != 8:
+            if not required:  # Decode-only optimization; every rank can use the original reduce.
+                return group, rank
             raise RuntimeError("TP8 requires NVLS multicast support on every rank")
         group.attach_tail3(sym, handle.multicast_ptr, handle)
     return group, rank

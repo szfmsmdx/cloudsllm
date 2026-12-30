@@ -24,7 +24,7 @@ HOST := $(COMMON) -fPIC -fopenmp -fvisibility=hidden -I$(PYINC) -I$(TORCH)/inclu
 LINK := -L$(TORCH)/lib -L$(NCCL)/lib -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(TORCH)/lib:$(NCCL)/lib:$(CUDA_HOME)/lib64 \
         -ltorch_python -ltorch -ltorch_cuda -ltorch_cpu -lc10_cuda -lc10 -lcudart -l:libnccl.so.2
 OBJECTS := $(addprefix $(OUT)/,weights.o draft.o checkpoint.o distributed_draft.o verify.o experts.o reduce.o reduce_aten.o kda.o kda_prefill.o moe.o ops.o dcp.o compact_attention.o stage.o select.o nucleus.o nucleus_aten.o paged.o network.o scheduler.o timing.o server.o bindings.o)
-OBJECTS += $(addprefix $(OUT)/,kda3.o index3.o mix3.o tail3.o router3.o reduce4.o mla4_pack.o)
+OBJECTS += $(addprefix $(OUT)/,kda3.o index3.o mix3.o post7.o tail3.o router3.o reduce4.o decode7.o mla4_pack.o)
 LINK += -lcublasLt -L$(CUDA_HOME)/lib64/stubs -lcuda -ldl
 $(OUT)/_cloudsllm.so: $(OBJECTS)
 	$(CXX) -shared -fopenmp $^ $(LINK) -o $@
@@ -38,7 +38,7 @@ $(OUT)/%.o: src/%.cpp
 	@mkdir -p $(OUT)
 	$(CXX) $(HOST) -MMD -MP -c $< -o $@
 CUDA_TARGET = -arch=$(ARCH)
-$(OUT)/mix3.o $(OUT)/index3.o $(OUT)/tail3.o $(OUT)/reduce4.o: CUDA_TARGET = -gencode arch=compute_103a,code=sm_103a
+$(OUT)/mix3.o $(OUT)/post7.o $(OUT)/index3.o $(OUT)/tail3.o $(OUT)/reduce4.o $(OUT)/decode7.o: CUDA_TARGET = -gencode arch=compute_103a,code=sm_103a
 $(OUT)/%.o: src/%.cu
 	@mkdir -p $(OUT)
 	$(NVCC) $(COMMON) $(CUDA_TARGET) -Xcompiler=-fPIC --expt-relaxed-constexpr -lineinfo -MMD -c $< -o $@

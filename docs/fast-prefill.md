@@ -2,6 +2,8 @@
 
 使用 [服务启动说明](service.md) 的权重索引和模型目录。选择已验证的 Kimi K3.1 Pro / DFlash2、TP8、DCP8、EP2 和 5 位置验证。使用 SM103a 且八卡 P2P、NVLink 多播可用的机器；每个进程在首次 CUDA 操作前按本机拓扑绑核。
 
+007 的验证规约、混长检索、图捕获和调度开关见[高并发验证](verify7.md)。
+
 ## 编译与启动
 
 使用锁定的 K3.1 专用镜像（PyTorch 2.14.1+cu130），需要 `flashinfer.kda.RecurrentKDAPrefillWrapper` 和镜像自带的 SM103a 专用库。通用 [FlashInfer 桥](flashinfer.md)的安装示例不保证这两个接口可用。每个 rank 先选定本地设备。以下设置对八个 rank 一致。

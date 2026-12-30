@@ -4,6 +4,8 @@
 #include <array>
 #include <ATen/ATen.h>
 #include <bitset>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <iostream>
 #include <sstream>
@@ -45,6 +47,10 @@ struct Trace {
             assignments+=std::max(count[0],count[1]);
             experts+=std::max(seen[0].count(),seen[1].count());
         }
+        if (batch==1 && (steps==8192 || steps==16384)) {
+            auto* trace=std::getenv("CLOUDSLLM_MOE_TRACE7");
+            if (trace && !std::strcmp(trace,"1")) report_tiles(all.const_data_ptr<int64_t>());
+        }
         return {experts,assignments};
     }
     size_t count=0;
@@ -73,6 +79,47 @@ struct Trace {
         float result{};
         C10_CUDA_CHECK(cudaEventElapsedTime(&result,events[first].stamp,events[last].stamp));
         return result;
+    }
+    // Wide diagnostic only. Reuse the validated CPU copy and recorded
+    // events; do not synchronize a live layer or export per-token IDs.
+    void report_tiles(const int64_t* ids) const {
+        int layer=0;
+        for (size_t i=1;i<count;++i) {
+            if (events[i].stage!=Stage::experts) continue;
+            ++layer;
+            TORCH_CHECK(layer<=92,"Unexpected MoE timing event");
+            std::array<int,896> freq{};
+            for (int j=0;j<steps*16;++j) ++freq[*ids++];
+            std::ostringstream line;
+            line<<"moe7_layer {\"steps\":"<<steps<<",\"span\":"<<span
+                <<",\"layer\":"<<layer<<",\"expert_us\":"<<1000.*ms(i-1,i)<<",\"ep\":[";
+            // Also count an even/odd split as an offline control. The
+            // actual tensors and the contiguous EP ownership never change.
+            int even=0,even256=0;
+            for (int ep=0;ep<2;++ep) {
+                int rows=0,active=0,peak=0,t64=0,t128=0,t192=0,t256=0;
+                for (int j=0;j<448;++j) {
+                    int n=freq[ep*448+j];
+                    rows+=n;
+                    active+=n>0;
+                    peak=std::max(peak,n);
+                    t64+=(n+63)/64;
+                    t128+=(n+127)/128;
+                    t192+=(n+191)/192;
+                    t256+=(n+255)/256;
+                    if (!(j&1)) {
+                        even+=n;
+                        even256+=(n+255)/256;
+                    }
+                }
+                line<<(ep?",":"")<<"{\"routes\":"<<rows<<",\"active\":"<<active
+                    <<",\"peak\":"<<peak<<",\"tiles64\":"<<t64<<",\"tiles128\":"<<t128
+                    <<",\"tiles192\":"<<t192<<",\"tiles256\":"<<t256<<"}";
+            }
+            line<<"],\"even_routes\":"<<even<<",\"even_tiles256\":"<<even256<<"}\n";
+            std::clog<<line.str();
+        }
+        TORCH_CHECK(layer==92,"Missing MoE timing events");
     }
     void publish(bool detailed) {
         auto total=ms(0,count-1);

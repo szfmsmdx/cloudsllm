@@ -79,34 +79,73 @@ constexpr int shared_budget(Overlap policy,int budget,bool shared) {
     return shared && policy==Overlap::balanced ? std::min(budget,8192) : budget;
 }
 
-// One additional FIFO tail before a wide body. Move one verification pass
-// forward, then spend that credit on the very next waiting tail only. Never
-// let credit skip the decode opportunity between two long body chunks.
+// A FIFO admission (LAST6) or a nearly complete short output (TAIL7) can
+// move one verification pass before a wide body. Both use the same credit:
+// spend it on the very next waiting tail, never between two body chunks.
 class LastCall {
-    enum class State { idle, joined, verified, credit };
+    enum class State { idle, joined, verified, tail_verified, credit };
     State state_=State::idle;
 public:
+    // The pending body can disappear on disconnect. Never pass an unused
+    // verification or credit to a replacement admitted into the same slot.
+    constexpr void reset() { state_=State::idle; }
+    constexpr bool idle() const { return state_==State::idle; }
     constexpr bool available(int steps,int filled,int batch,int decoders,int limit) const {
         return state_==State::idle && steps==16384 && filled>0 && filled+2<=batch &&
                decoders>0 && (decoders+1)*4<limit;
     }
     static constexpr bool short_prompt(std::size_t length) { return length && length<=256; }
+    static constexpr bool finishing(std::size_t prompt,std::size_t remaining) {
+        return short_prompt(prompt) && remaining && remaining<=5;
+    }
+    // The candidate must already be a legal shared 16K plan. Even a
+    // backlog that fits the next refill takes priority over an extra pass.
+    constexpr bool can_pull(bool shared,int steps,int filled,bool queued,int rounds,int ceiling) const {
+        return state_==State::idle && shared && steps==16384 && filled>0 &&
+               !queued && rounds>0 && rounds<ceiling;
+    }
     constexpr void join() { state_=State::joined; }
     constexpr bool joined() const { return state_==State::joined; }
     constexpr bool credit() const { return state_==State::credit; }
-    constexpr void decoded() {
+    constexpr void decoded(bool pulled=false) {
         if (joined()) state_=State::verified;
+        else if (pulled && state_==State::idle) state_=State::tail_verified;
     }
-    constexpr void advanced() {
-        state_=state_==State::verified ? State::credit : State::idle;
+    constexpr void advanced(int steps=16384) {
+        // If new pressure shrank the planned 16K block after TAIL7, expire
+        // its credit instead of skipping a turn on a different plan.
+        bool earn=state_==State::verified || (state_==State::tail_verified && steps==16384);
+        state_=earn ? State::credit : State::idle;
     }
     constexpr int next_gap(int regular,bool short_waiting) {
         if (credit()) {
             state_=State::idle;
             if (short_waiting && regular==1) return 0;
         }
-        if (state_==State::verified) return 0;
+        if (state_==State::verified || state_==State::tail_verified) return 0;
         return joined() ? std::min(1,regular) : regular;
+    }
+};
+
+// At high batch, trade two (four verifies + 4K) intervals for one
+// (eight verifies + 8K). Never wait for the batch to fill. Any intervening
+// admission, cancellation of the body or loss of eligibility disarms it.
+class PairWindow {
+    bool armed_=false;
+public:
+    static constexpr int interval=8;
+    static constexpr int steps=8192;
+    static constexpr bool supported(Overlap policy,int ceiling) {
+        return policy==Overlap::sustained && ceiling==4;
+    }
+    constexpr void committed(int count,bool paired) {
+        armed_=count==4096 || (paired && count==steps);
+    }
+    constexpr void reset() { armed_=false; }
+    bool eligible(bool shared,int decoders,bool queued,bool idle,Pending body) {
+        armed_=armed_ && shared && decoders>=30 && !queued && idle && !body.tail() &&
+               body.remaining()>=steps && body.start+steps<=524288;
+        return armed_;
     }
 };
 
@@ -151,6 +190,39 @@ inline Plan make_plan(std::span<const Pending> tasks,int budget,int max_rows,
     out.final=out.final && out.steps==base.remaining();
     return out;
 }
+
+// Two large rectangles from the same admission may run back-to-back.
+// Only arm for a complete first rectangle and one complete, uniform
+// remainder. The pending/active counts are checked before any new admission.
+class BurstWindow {
+    std::size_t pending_=0,active_=0;
+public:
+    static constexpr std::size_t minimum=16;
+    void committed(std::span<const Pending> group,const Plan& first,int filled,
+                   std::size_t active,int budget) {
+        pending_=0;
+        if (!first.final || first.rows.size()<minimum || int(group.size())!=filled ||
+            group.size()<first.rows.size()+minimum) return;
+        int length=0;
+        for (std::size_t i=0;i<group.size();++i) {
+            if (group[i].start || !LastCall::short_prompt(group[i].length)) return;
+            if (std::find(first.rows.begin(),first.rows.end(),i)!=first.rows.end()) continue;
+            if (length && length!=group[i].length) return;
+            length=group[i].length;
+        }
+        auto left=group.size()-first.rows.size();
+        // All rows start at 0, so make_plan's only remaining limit is
+        // the per-rectangle row budget. The group already fits max_rows.
+        if (int(left)*length>std::min(budget,row_limit(budget,LongPrefill::conservative))) return;
+        pending_=left;
+        active_=active;
+    }
+    bool take(std::size_t pending,std::size_t active,std::size_t queued,bool idle) {
+        bool ready=pending_ && idle && pending==pending_ && active==active_ && queued==pending;
+        pending_=0; // expires even on cancellation, pressure, or credit
+        return ready;
+    }
+};
 
 // Keep decode moving during long prefill. Admit useful prompt work sooner
 // when the batch is small. Gap is measured in completed decode passes.

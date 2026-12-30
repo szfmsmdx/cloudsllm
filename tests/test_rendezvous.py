@@ -45,7 +45,8 @@ class RendezvousTest(unittest.TestCase):
         group.attach_tail3.assert_not_called()
 
     def test_consumers(self):
-        for args, mib in [({}, 0), (dict(INDEX3="1"), 142),
+        for args, mib in [({}, 0), (dict(INDEX3="1"), 142), (dict(DECODE7="1"), 142),
+                          (dict(GATE7="1"), 142),
                           (dict(INDEX3="1", INDEX3_NCCL="1", TAIL3="1"), 142),
                           (dict(WIDE4="1", INDEX3="1", INDEX3_NCCL="1", LOCAL_KV4="1"), 562),
                           (dict(WIDE4="1", TAIL3="1"), 562)]:
@@ -63,14 +64,24 @@ class RendezvousTest(unittest.TestCase):
     def test_disagree_before_native_init(self):
         for key in ("INDEX3_NCCL", "TAIL3", "PEER_MIB", "WIDE4", "SHARED5", "PIPE6", "SCORE5",
                     "SCORE5_AUDIT", "ROUTER3_AUDIT", "LATENT4_IMPL",
-                    "FRONT6", "FRONT6_AUDIT", "FI_BASELINE6", "KV6", "KV6_AUDIT"):
+                    "FRONT6", "FRONT6_AUDIT", "FI_BASELINE6", "KV6", "KV6_AUDIT",
+                    "ROUTER7", "ROUTER7_AUDIT", "MX7", "DECODE7", "DECODE7_AUDIT", "POST7", "ENTRY7",
+                    "STRIPE7", "TRIM7", "HIGH_GRAPH7", "GATE7", "ROUTER_TC7"):
             self.mismatch = {key: "1"}
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "CLOUDSLLM_" + key):
                 self.start()
         self.native.Parallel.assert_not_called()
         self.sym.rendezvous.assert_not_called()
 
+    def test_decode_only_falls_back_together(self):
+        os.environ["CLOUDSLLM_DECODE7"] = "1"
+        self.torch.tensor.return_value.item.return_value = 7
+        group, _ = self.start()
+        self.dist.all_reduce.assert_called_once()
+        group.attach_tail3.assert_not_called()
+
     def test_peer_without_multicast(self):
+        os.environ["CLOUDSLLM_DECODE7"] = "1"
         os.environ["CLOUDSLLM_TAIL3"] = "1"
         self.torch.tensor.return_value.item.return_value = 7
         with self.assertRaisesRegex(RuntimeError, "NVLS"):

@@ -1,4 +1,5 @@
 #include "cloudsllm/select.cuh"
+#include "cloudsllm/stripe7.hpp"
 #include "index3.cuh"
 #include <cub/block/block_scan.cuh>
 #include <math_constants.h>
@@ -10,6 +11,7 @@ namespace {
 constexpr int lanes=256, per_lane=16, tile=lanes*per_lane;
 constexpr int bins=2048;
 static_assert(ranks==8 && top_k==2048 && tile==4096);
+static_assert(ranks==stripe7::peers && top_k==stripe7::top);
 struct Cursor { unsigned prefix, needed; };
 struct Pair { int above, equal; };
 struct Sum {
@@ -23,6 +25,11 @@ struct Scratch {
     Pair* offsets;
     unsigned* mask;
     Layout map;
+    bool striped=false;
+
+    __device__ int query(int n,int row) const {
+        return striped ? stripe7::query(map.rank,row) : map.rank*n+row;
+    }
 };
 
 // Round the causal length up by one page, with enough -inf entries to
@@ -30,17 +37,19 @@ struct Scratch {
 __device__ int width_for(Layout m,int query) {
     if (!m.lengths) return m.local_span;
     int end=query<m.batch*m.steps?m.lengths[query/m.steps]+query%m.steps+1:0;
-    return max(top_k/ranks,((end+63)>>6)*8);
+    return stripe7::width(end);
 }
 
+template<bool Stripe>
 __global__ void push_rows(Layout m,const float* local,ScorePeers peers,int n) {
     int row=blockIdx.y;
     int col=(blockIdx.x*blockDim.x+threadIdx.x)*4;
     int valid=width_for(m,row);
     if (col>=valid || col>=m.local_span) return;
-    int dest=row/n;
+    int dest=Stripe ? stripe7::owner(row) : row/n;
+    int slot=Stripe ? stripe7::slot(row) : row%n;
     auto from=local+size_t(row)*m.local_span+col;
-    auto to=peers.data[dest]+size_t(m.rank*n+(row%n))*m.local_span+col;
+    auto to=peers.data[dest]+size_t(m.rank*n+slot)*m.local_span+col;
     *reinterpret_cast<float4*>(to)=*reinterpret_cast<const float4*>(from);
 }
 
@@ -64,10 +73,10 @@ __device__ unsigned ordered(float f) {
 struct Slice {
     const float* data;
     int width,base;
-    __device__ Slice(const float* scores,int span,Layout map) {
+    __device__ Slice(const float* scores,int span,const Scratch& tmp) {
         int per=gridDim.x/ranks;
         int peer=blockIdx.x/per, first=(blockIdx.x%per)*tile;
-        int valid=width_for(map,int(map.rank*gridDim.y+blockIdx.y));
+        int valid=width_for(tmp.map,tmp.query(gridDim.y,blockIdx.y));
         width=min(tile,min(valid,span)-first);
         data=scores+size_t(peer*gridDim.y+blockIdx.y)*span+first;
         base=peer*span+first;
@@ -81,7 +90,7 @@ __global__ void histogram(const float* all,int span,Scratch tmp) {
     int t=threadIdx.x,row=blockIdx.y;
     for (int i=t;i<size;i+=lanes) hist[i]=0;
     auto prior=Shift==21?0u:tmp.cursor[row].prefix;
-    Slice input(all,span,tmp.map);
+    Slice input(all,span,tmp);
     if (input.width<=0) return;
     __syncthreads();
     // local_span is always a multiple of eight.
@@ -138,7 +147,7 @@ __global__ void classify(const float* all,int span,Scratch tmp) {
     int flat=row*gridDim.x+blockIdx.x;
     auto cut=tmp.cursor[row].prefix;
     unsigned above=0,equal=0;
-    Slice input(all,span,tmp.map);
+    Slice input(all,span,tmp);
     if (input.width<=0) {
         if (!t) tmp.offsets[flat]={0,0};
         return;
@@ -186,7 +195,7 @@ __global__ void scatter(Scratch tmp,int span,int64_t* out) {
     __shared__ typename Scan::TempStorage temp;
     int t=threadIdx.x,row=blockIdx.y,flat=row*gridDim.x+blockIdx.x;
     int per=gridDim.x/ranks;
-    if (int(blockIdx.x%per)*tile>=width_for(tmp.map,tmp.map.rank*gridDim.y+row)) return;
+    if (int(blockIdx.x%per)*tile>=width_for(tmp.map,tmp.query(gridDim.y,row))) return;
     auto cursor=tmp.cursor[row];
     auto mask=tmp.mask[flat*lanes+t];
     auto offset=tmp.offsets[flat];
@@ -293,17 +302,27 @@ extern "C" cudaError_t cloudsllm_select(const float* all,int n,int span,int64_t*
     return cloudsllm_select_rows(m,all,n,out,work,bytes,stream);
 }
 
-extern "C" cudaError_t cloudsllm_push_scores(Layout m,const float* local,
-                                             ScorePeers peers,cudaStream_t stream) {
+template<bool Stripe>
+static cudaError_t push(Layout m,const float* local,ScorePeers peers,cudaStream_t stream) {
     int n=(m.batch*m.steps+7)/8;
     if (!m.lengths || !local || !cloudsllm_select_workspace(n,m.local_span) ||
         m.rank<0 || m.rank>=ranks) return cudaErrorInvalidValue;
-    push_rows<<<dim3((m.local_span+1023)/1024,n*ranks),256,0,stream>>>(m,local,peers,n);
+    push_rows<Stripe><<<dim3((m.local_span+1023)/1024,n*ranks),256,0,stream>>>(m,local,peers,n);
     return cudaGetLastError();
 }
 
-extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int64_t* out,
-                                             void* work,size_t bytes,cudaStream_t stream) {
+extern "C" cudaError_t cloudsllm_push_scores(Layout m,const float* local,
+                                             ScorePeers peers,cudaStream_t stream) {
+    return push<false>(m,local,peers,stream);
+}
+
+cudaError_t push_stripe7(Layout m,const float* local,ScorePeers peers,cudaStream_t stream) {
+    if (!stripe7::shape(m.batch,m.steps,m.local_span*ranks)) return cudaErrorInvalidValue;
+    return push<true>(m,local,peers,stream);
+}
+
+static cudaError_t select_rows(Layout m,const float* all,int n,int64_t* out,
+                               void* work,size_t bytes,cudaStream_t stream,bool stripe) {
     int span=m.local_span;
     if (m.lengths && (m.rank<0 || m.rank>=ranks || n!=(m.batch*m.steps+7)/8))
         return cudaErrorInvalidValue;
@@ -313,7 +332,7 @@ extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int
     auto cursor=static_cast<Cursor*>(work);
     auto hist=reinterpret_cast<int*>(cursor+n);
     auto prefix=reinterpret_cast<Pair*>(hist+bins*n);
-    Scratch tmp{cursor,hist,prefix,reinterpret_cast<unsigned*>(prefix+tiles*n),m};
+    Scratch tmp{cursor,hist,prefix,reinterpret_cast<unsigned*>(prefix+tiles*n),m,stripe};
     dim3 grid(tiles,n);
 #ifdef CLOUDSLLM_SHORTLIST_TOPK
     // Strictly a prefill specialization. Reuse the stock mask space, including
@@ -336,5 +355,16 @@ extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int
     if (err!=cudaSuccess) return err;
     scatter<<<grid,lanes,0,stream>>>(tmp,span,out);
     return cudaGetLastError();
+}
+extern "C" cudaError_t cloudsllm_select_rows(Layout m,const float* all,int n,int64_t* out,
+                                             void* work,size_t bytes,cudaStream_t stream) {
+    return select_rows(m,all,n,out,work,bytes,stream,false);
+}
+
+cudaError_t select_stripe7(Layout m,const float* all,int n,int64_t* out,void* work,
+                           size_t bytes,cudaStream_t stream) {
+    if (!stripe7::shape(m.batch,m.steps,m.local_span*ranks) || !m.lengths)
+        return cudaErrorInvalidValue;
+    return select_rows(m,all,n,out,work,bytes,stream,true);
 }
 } // namespace cloudsllm::dcp

@@ -23,4 +23,9 @@ extern "C" cudaError_t cloudsllm_push_scores(Layout map,const float* local,
 extern "C" cudaError_t cloudsllm_select_rows(Layout map,const float* scores,int queries,
                                              int64_t* selected,void* workspace,std::size_t bytes,
                                              cudaStream_t stream);
+// Paired entry points for cyclic query ownership. Keep the sender-major
+// inbox strides and the existing post-push and post-attention fences.
+cudaError_t push_stripe7(Layout map,const float* local,ScorePeers peers,cudaStream_t stream);
+cudaError_t select_stripe7(Layout map,const float* scores,int queries,int64_t* selected,
+                           void* workspace,std::size_t bytes,cudaStream_t stream);
 } // namespace cloudsllm::dcp

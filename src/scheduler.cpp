@@ -15,6 +15,7 @@
 #include <iostream>
 #include <list>
 #include <optional>
+#include <sstream>
 
 namespace cloudsllm {
 namespace {
@@ -250,7 +251,14 @@ class Scheduler {
         long_prefill_==schedule::LongPrefill::large
         ? schedule::overlap(option("CLOUDSLLM_OVERLAP5")) : schedule::Overlap::off;
     const bool late_=overlap_==schedule::Overlap::sustained && option("CLOUDSLLM_LAST6")=="1";
+    const bool pull_=late_ && option("CLOUDSLLM_TAIL7")=="1";
+    const bool pair_=schedule::PairWindow::supported(overlap_,cfg_.decode_interval) &&
+        option("CLOUDSLLM_PAIR7")=="1";
+    schedule::PairWindow window_;
+    const bool burst7_=overlap_==schedule::Overlap::sustained && option("CLOUDSLLM_BURST7")=="1";
+    schedule::BurstWindow burst_window_;
     const bool trace_=option("CLOUDSLLM_PLAN6_LOG")=="1";
+    const bool coverage_=option("CLOUDSLLM_PLAN7_LOG")=="1";
     schedule::LastCall last_;
     void activate(std::span<const PagePool::PageId> ids) {
         if (!storage_.enabled() || ids.empty()) return;
@@ -366,7 +374,10 @@ class Scheduler {
         last_.join();
         return true;
     }
-    void prefill(std::vector<Task*>& waiting,bool shared) {
+    // False means TAIL7 moved a verification here. Do not commit any
+    // prefill work: the next iteration must recheck cancellation and load.
+    bool try_prefill(std::vector<Task*>& waiting,bool shared,int singles,int gap,int finishing,bool paired,
+                     int skipped) {
         std::vector<schedule::Pending> info;
         for (auto* row : waiting) {
             info.push_back({int(row->sequence.committed_tokens()),int(row->client->input.prompt.size())});
@@ -375,7 +386,11 @@ class Scheduler {
             stats_->queued.load()==uint64_t(!waiting.front()->started);
         const bool allow=shared && !pressure(*waiting.front());
         auto budget=schedule::shared_budget(overlap_,cfg_.prefill_chunk,allow);
-        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow);
+        // Check arrivals again at dispatch, even if sustained would allow
+        // a small queue to wait through a wide body.
+        paired=paired && !stats_->queued.load();
+        if (paired) budget=schedule::PairWindow::steps;
+        auto plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_,alone || allow || paired);
         bool joined=late_ && allow && !plan.final && waiting.size()==1 && last_call(plan.steps);
         if (joined) {
             auto& task=active_.back();
@@ -383,11 +398,36 @@ class Scheduler {
             info.push_back({int(task.sequence.committed_tokens()),int(task.client->input.prompt.size())});
             plan=schedule::make_plan(info,budget,cfg_.prefill_batch,long_prefill_);
         }
+        const bool eligible=late_ && finishing && last_.can_pull(allow,plan.steps,replenished_,
+            stats_->queued.load()!=0,rounds_,cfg_.decode_interval);
+        if (pull_ && eligible) return false;
+        const int filled=replenished_;
+        if (burst7_ && !skipped && !singles && last_.idle())
+            burst_window_.committed(info,plan,filled,active_.size(),budget);
         if (!plan.final) {
             replenished_=0;
-            last_.advanced();
+            last_.advanced(plan.steps);
         }
         int count=plan.steps;
+        if (coverage_) {
+            // Snapshot the queue before decrementing it for newly started
+            // rows. No extra device events or synchronization for tracing.
+            const auto queued=stats_->queued.load();
+            auto unstarted=std::count_if(waiting.begin(),waiting.end(),[](Task* t){return !t->started;});
+            auto first=info[plan.rows.front()];
+            std::ostringstream line;
+            line<<"plan7 prefill ns="<<tick()<<" rows="<<plan.rows.size()<<" steps="<<count
+                <<" start="<<first.start<<" remaining="<<first.remaining()<<" final="<<plan.final
+                <<" verify="<<active_.size()-waiting.size()-singles<<" single="<<singles
+                <<" pending="<<waiting.size()<<" unstarted="<<unstarted<<" queued="<<queued
+                <<" slots="<<free_.size()<<" pages_free="<<cfg_.pages-reserved_
+                <<" pressure="<<schedule::pressure(overlap_,queued,cfg_.prefill_batch,free_.size(),
+                                                  filled,waiting.front()->started)
+                <<" gap="<<gap<<" rounds="<<rounds_<<" filled="<<filled<<" late="<<joined
+                <<" finishing="<<finishing<<" eligible="<<eligible<<" credit="<<last_.credit()
+                <<" paired="<<paired<<" burst7="<<(skipped>0)<<" skipped="<<skipped<<"\n";
+            std::cerr<<line.str();
+        }
         if (option("CLOUDSLLM_PLAN4_LOG")=="1") {
             std::cerr<<"plan4 rows="<<plan.rows.size()<<" steps="<<count
                      <<" start="<<info[plan.rows.front()].start<<" final="<<plan.final
@@ -440,6 +480,8 @@ class Scheduler {
             }
             if (plan.final) emit(task,outputs.at(i));
         }
+        if (pair_) window_.committed(!plan.final && waiting.size()==1 ? count : 0,paired);
+        return true;
     }
     void decode(std::vector<Task*>& rows, bool verify) {
         if (rows.empty()) return;
@@ -499,7 +541,17 @@ public:
                 return schedule::Pending{int(r->sequence.committed_tokens()),
                                          int(r->client->input.prompt.size())}.tail();
             });
-            if (pending.empty()) last_={};
+            // Consume before taking anything from the listener. If armed,
+            // all pending rows are tails, so can_admit cannot refill here.
+            const bool follow=burst7_ && burst_window_.take(pending.size(),active_.size(),
+                stats_->queued.load(),last_.idle() && single.empty() && tail && !rounds_) &&
+                std::all_of(verify.begin(),verify.end(),[](Task* t) {
+                    return schedule::LastCall::short_prompt(t->client->input.prompt.size());
+                });
+            if (pending.empty()) {
+                last_.reset();
+                window_.reset();
+            }
             if (schedule::can_admit(pending.empty(),refill_,tail,replenished_)) {
                 auto previous=pending.size();
                 while (int(pending.size())<cfg_.prefill_batch && !free_.empty()) {
@@ -519,25 +571,65 @@ public:
                                             tail,pending.empty() || pressure(*pending.front()));
             bool burst=shared && overlap_==schedule::Overlap::balanced;
             int gap=schedule::gap(n,cfg_.max_active,cfg_.decode_interval,near_finish || burst);
+            bool paired=false;
+            if (pair_ && !pending.empty()) {
+                auto* body=pending.front();
+                paired=window_.eligible(shared && body->started,n,stats_->queued.load()!=0,
+                    last_.idle(),{int(body->sequence.committed_tokens()),int(body->client->input.prompt.size())});
+                if (paired) gap=schedule::PairWindow::interval;
+            }
             if (late_) {
                 bool ready=last_.credit() && single.empty() &&
                     std::any_of(pending.begin(),pending.end(),[](Task* t) {
                         return !t->started && schedule::LastCall::short_prompt(t->client->input.prompt.size());
                     });
+                if (coverage_ && last_.credit())
+                    std::cerr<<"plan7 credit ns="<<tick()<<" used="<<(ready && gap==1)<<"\n";
                 gap=last_.next_gap(gap,ready);
                 if (trace_ && ready && n && !gap) std::cerr<<"plan6 redeem ns="<<tick()<<"\n";
             }
+            int skipped=follow ? gap : 0;
+            if (follow) gap=0;
+            int finishing=0;
+            if (coverage_ || (pull_ && shared && rounds_>=gap))
+                finishing=std::count_if(verify.begin(),verify.end(),[](Task* t) {
+                    return schedule::LastCall::finishing(t->client->input.prompt.size(),
+                                                         t->client->output.remaining());
+                });
+            bool pulled=false;
             if (!pending.empty() && rounds_>=gap) {
-                prefill(pending,schedule::widen(overlap_,shared,n,cfg_.max_active));
-                rounds_=0;
-            } else if (n) {
+                if (try_prefill(pending,schedule::widen(overlap_,shared,n,cfg_.max_active),
+                                int(single.size()),gap,finishing,paired,skipped)) {
+                    rounds_=0;
+                    continue;
+                }
+                pulled=true;
+            }
+            if (n) {
+                const auto start=coverage_ ? tick() : 0;
+                const auto completed=coverage_ ? stats_->completed.load() : 0;
+                const auto cancelled=coverage_ ? stats_->cancellations.load() : 0;
+                int span=0;
+                if (coverage_) for (auto* t:verify)
+                    span=std::max(span,int(t->sequence.committed_tokens())+block);
                 if (trace_) std::cerr<<"plan6 decode ns="<<tick()<<" rows="<<n
-                                     <<" moved="<<last_.joined()<<"\n";
+                                     <<" moved="<<(last_.joined() || pulled)<<"\n";
                 decode(verify,true);
                 decode(single,false);
-                last_.decoded();
+                if (coverage_) {
+                    std::ostringstream line;
+                    line<<"plan7 decode ns="<<start<<" end="<<tick()<<" verify="<<verify.size()
+                        <<" single="<<single.size()<<" span="<<span<<" pending="<<pending.size()
+                        <<" gap="<<gap<<" rounds="<<rounds_<<" late="<<last_.joined()
+                        <<" finishing="<<finishing<<" pulled="<<pulled
+                        <<" paired="<<paired
+                        <<" completed="<<stats_->completed.load()-completed
+                        <<" cancelled="<<stats_->cancellations.load()-cancelled<<"\n";
+                    std::cerr<<line.str();
+                }
+                last_.decoded(pulled);
                 ++stats_->decode_passes;
-                rounds_=std::min(rounds_+1,cfg_.decode_interval);
+                rounds_=std::min(rounds_+1,paired ? schedule::PairWindow::interval : cfg_.decode_interval);
             }
         }
     }

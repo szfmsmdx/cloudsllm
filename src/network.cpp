@@ -11,6 +11,7 @@
 #include "kda3.hpp"
 #include "reduce4.hpp"
 #include "pipe6.hpp"
+#include "decode7.hpp"
 #include <cstdio>
 #include "cloudsllm/ops.cuh"
 #include "cloudsllm/residual3.cuh"
@@ -160,6 +161,8 @@ Tensor Parallel::gather(const Tensor& x) const {
 }
 
 namespace {
+enum class MixPath { base, fused, tree };
+
 struct MixNorm {
     Tensor query, gamma;
     MixNorm(const Weights& w, const std::string& pre, const std::string& norm)
@@ -179,19 +182,21 @@ struct MixNorm {
         return a;
     }
     Tensor run(const std::vector<Tensor>& completed, const Tensor& partial,
-               bool fast, Tensor* tap=nullptr, const Tensor* delta=nullptr, Tensor* updated=nullptr) const {
+               MixPath path, Tensor* tap=nullptr,
+               const Tensor* delta=nullptr, Tensor* updated=nullptr) const {
         Tensor out;
         auto a=inputs(completed,partial,out);
         if (tap) {
             *tap = at::empty_like(partial);
             a.mixed = ptr(*tap);
         }
-        if(fast && a.count>1) {
+        if(path==MixPath::fused && a.count>1) {
             C10_CUDA_CHECK(residual3::mix(a,partial.size(0),delta?ptr(*delta):nullptr,
                                          updated?ptr(*updated):nullptr,stream()));
         } else {
             TORCH_CHECK(!delta && !updated, "A pending prefix add requires fused mix");
-            C10_CUDA_CHECK(ops::mix_norm(a, partial.size(0), stream()));
+            if(path==MixPath::tree && a.count>1) C10_CUDA_CHECK(residual3::post7(a,partial.size(0),stream()));
+            else C10_CUDA_CHECK(ops::mix_norm(a, partial.size(0), stream()));
         }
         return out;
     }
@@ -267,7 +272,7 @@ struct FeedForward {
         }
     }
     Tensor run(const Tensor& x, const Parallel& group, const Tensor* prefix, bool wide,
-               Shared5* lane) const {
+               Shared5* lane, bool verify5) const {
         timing::mark(timing::Stage::residual);
         matched::boundary("ffn_core",x.size(0));
         // Wide prefill: land both partial outputs in their final symmetric
@@ -300,10 +305,10 @@ struct FeedForward {
         if(lane && enabled3("CLOUDSLLM_FRONT6"))
             publisher={lane->side,lane->ready,lane->done};
         auto out = routed->fp32_latent()
-            ? routed->forward_fp32(group,x,reduce_in,wide,routed_slot,publisher)
-            : routed->forward(group,x,project(x,reduce_in),wide,routed_slot);
+            ? routed->forward_fp32(group,x,reduce_in,wide,routed_slot,publisher,verify5)
+            : routed->forward(group,x,project(x,reduce_in),wide,routed_slot,{},verify5);
 #else
-        auto out = routed->forward(group,x,project(x,reduce_in),wide,routed_slot);
+        auto out = routed->forward(group,x,project(x,reduce_in),wide,routed_slot,{},verify5);
 #endif
         timing::mark(timing::Stage::experts);
         if(prefix) {
@@ -472,11 +477,11 @@ struct SparseAttention {
         cache = at::zeros({b,capacity,kv_dim},qa.options().dtype(at::kByte));
     }
     Tensor paged(const Tensor& x, const PagedPool& pool, const Tensor& pages,
-                 const Tensor& lengths, int span, Tensor dst) {
+                 const Tensor& lengths, int span, Tensor dst, bool verify5) {
         auto latent_q = rms(project(x,qa),qan);
         auto low = project(x,kva);
         auto kv = at::cat({rms(low.narrow(1,0,latent),kvn),low.narrow(1,latent,64)},1);
-        auto values = retriever->run(pool,pages,lengths,span,x,latent_q,kv);
+        auto values = retriever->run(pool,pages,lengths,span,x,latent_q,kv,verify5);
         values.mul_(project(x,gate).sigmoid_());
         return out_proj(values,output,dst);
     }
@@ -533,7 +538,8 @@ struct Network::Impl {
     unsigned logged3 = 0;
     std::unique_ptr<Shared5> shared5;
     std::unique_ptr<Pipe6> pipe6;
-    unsigned logged_pipe6 = 0;
+    unsigned logged_pipe6 = 0, logged_decode7 = 0;
+    bool decode7_ready = false;
     Impl(const Weights& w,std::shared_ptr<Parallel> g,int n)
         : group(std::move(g)), last(w,"model.output_attn_res","model.norm") {
         TORCH_CHECK(n > 0 && n <= 93 && group && group->rank() == w.rank());
@@ -552,13 +558,21 @@ struct Network::Impl {
                     "rows4:4096 or rows4:2048,4096 on all eight ranks");
         if (!w.rank() && gate.code())
             std::cerr << "FP32 router row sharding parts=4 mode=" << gate.code() << "\n";
-        const int mode=int(enabled3("CLOUDSLLM_WIDE4")) | (int(enabled3("CLOUDSLLM_PIPE6"))<<1) |
-                       (int(enabled3("CLOUDSLLM_SHARED5"))<<2) | (int(enabled3("CLOUDSLLM_FRONT6"))<<3) |
-                       (int(enabled3("CLOUDSLLM_FRONT6_AUDIT"))<<4) |
-                       (int(enabled3("CLOUDSLLM_KV6"))<<5) | (int(enabled3("CLOUDSLLM_KV6_AUDIT"))<<6);
+        constexpr std::array names{"WIDE4","PIPE6","SHARED5","FRONT6","FRONT6_AUDIT","KV6","KV6_AUDIT",
+                                   "ROUTER7","ROUTER7_AUDIT","MX7","DECODE7","DECODE7_AUDIT","POST7","ENTRY7",
+                                   "STRIPE7","TRIM7","HIGH_GRAPH7","GATE7","ROUTER_TC7"};
+        static_assert(names.size()<31);
+        const bool requested=enabled3("CLOUDSLLM_DECODE7") || enabled3("CLOUDSLLM_GATE7");
+        const bool capable=requested && group->multicast3() && decode7::available(w.rank());
+        int mode=int(capable)<<names.size();
+        for(size_t i=0;i<names.size();++i)
+            mode|=int(enabled3((std::string("CLOUDSLLM_")+names[i]).c_str()))<<i;
         auto agreed=group->gather(at::full({1},mode,head.options().dtype(at::kInt))).cpu();
         auto* flags=agreed.const_data_ptr<int>();
-        constexpr std::array names{"WIDE4","PIPE6","SHARED5","FRONT6","FRONT6_AUDIT","KV6","KV6_AUDIT"};
+        // A single unsupported device forces the whole TP group onto the old path.
+        decode7_ready=capable;
+        for(int i=0;i<tp;++i) decode7_ready&=bool(flags[i] & (1<<names.size()));
+        if (requested && !w.rank()) std::cerr<<"[decode7] available="<<decode7_ready<<"\n";
         for (int i=1;i<tp;++i)
             for(size_t j=0;j<names.size();++j)
                 TORCH_CHECK(!((flags[i]^flags[0])&(1<<j)), "Inconsistent CLOUDSLLM_",names[j]," across ranks");
@@ -696,7 +710,32 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
     const bool fast_mix=mix && (*mix=='1' || (bulk && *mix=='2'));
     const bool shard_ffn=bulk && enabled3("CLOUDSLLM_TAIL3");
     const bool nvls=wide && shard_ffn && fast_mix && enabled3("CLOUDSLLM_REDUCE4");
+    const bool gate7=enabled3("CLOUDSLLM_GATE7");
+    const auto dec=decode7::select(b,t,verify,bool(m.pool),
+                                  m.decode7_ready && (gate7 || enabled3("CLOUDSLLM_DECODE7")),gate7);
+    const bool tree_shape=verify && t==5 && b>=30 && b<=48 && m.pool && !fast_mix;
+    const bool post7=tree_shape && enabled3("CLOUDSLLM_POST7");
+    const bool entry7=tree_shape && enabled3("CLOUDSLLM_ENTRY7");
+    auto base_mix=fast_mix ? MixPath::fused : MixPath::base;
+    auto input_mix=entry7 ? MixPath::tree : base_mix;
+    auto post_mix=post7 ? MixPath::tree : base_mix;
+    const bool audit=dec.active() && enabled3("CLOUDSLLM_DECODE7_AUDIT");
     Tensor stage;
+    std::vector<Tensor> differences;
+    auto buffer=[&](int offset) {
+        return m.group->storage3().narrow(0,offset,dec.rows*width).view({dec.rows,width});
+    };
+    Tensor alternate, raw_audit;
+    if(dec.active()) {
+        stage=buffer(dec.offset(0));
+        if(dec.gate) alternate=buffer(dec.offset(1));
+        if(audit) {
+            if(dec.gate) raw_audit=buffer(decode7::audit_offset);
+            cudaStreamCaptureStatus status;
+            C10_CUDA_CHECK(cudaStreamIsCapturing(stream(),&status));
+            TORCH_CHECK(status==cudaStreamCaptureStatusNone,"DECODE7_AUDIT requires eager verification");
+        }
+    }
     Pipe6* pipe=nullptr;
     if(nvls) {
         TORCH_CHECK(arena3(*m.group).supports(t));
@@ -729,32 +768,52 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
         auto& l = m.layers[i];
         Tensor tap;
         matched::boundary("layer",i);
-        auto normed = l.attention.run(blocks,partial,fast_mix,features && tapped(i) ? &tap : nullptr);
+        auto normed = l.attention.run(blocks,partial,input_mix,features && tapped(i) ? &tap : nullptr);
         nsolo+=fast_mix && !blocks.empty();
         if (tap.defined()) taps.push_back(tap);
         timing::mark(timing::Stage::residual);
         matched::boundary("attn_core",l.recurrent?0:1);
-        // At each 12-layer boundary the reduction becomes a live residual
-        // and cannot alias the FFN input. Leave those layers on NCCL.
-        Tensor dst=nvls && i%12!=0 && (l.recurrent || m.pool) ? stage : Tensor{};
+        // Decode snapshots are cloned below. Wide prefill leaves the eight
+        // boundary projections on NCCL, as their results outlive the stage.
+        const bool direct=dec.direct(i);
+        Tensor dst;
+        if(direct) dst=dec.gate && i%2 ? alternate : stage;
+        else if(nvls && i%12!=0 && (l.recurrent || m.pool)) dst=stage;
         auto attention = l.recurrent ? l.recurrent->run(normed,b,t,verify,m.slots,m.chunked,dst)
-            : m.pool ? l.sparse->paged(normed,*m.pool,m.pages,m.lengths,span,dst)
+            : m.pool ? l.sparse->paged(normed,*m.pool,m.pages,m.lengths,span,dst,verify && t==5)
                      : l.sparse->run(normed,positions,span);
         matched::boundary("attn_core_end",attention.size(0));
         timing::mark(l.recurrent?timing::Stage::kda:timing::Stage::attention);
         const bool piped=pipe && dst.defined();
+        Tensor reference, prior;
         if(dst.defined()) {
-            TORCH_CHECK(attention.data_ptr()==stage.data_ptr());
-            if(!piped) C10_CUDA_CHECK(reduce4::sum(ptr(stage),static_cast<bf*>(m.group->multicast3()),
+            TORCH_CHECK(attention.data_ptr()==dst.data_ptr());
+            if(direct) {
+                if(audit) {
+                    reference=attention.clone();
+                    m.group->reduce(reference);
+                    prior=partial;
+                }
+                C10_CUDA_CHECK(decode7::pull(arena3(*m.group),dec,m.group->rank(),stream(),
+                                             i,dec.add(i)?ptr(partial):nullptr,audit));
+            } else if(!piped) C10_CUDA_CHECK(reduce4::sum(ptr(stage),static_cast<bf*>(m.group->multicast3()),
                                                     t,m.group->rank(),7,nullptr,nullptr,stream()));
         } else m.group->reduce(attention);
         if(!piped) timing::mark(timing::Stage::reduce);
         Tensor post;
-        if (i % 12 == 0) {
-            blocks.push_back(partial);
-            partial = attention;
+        if (direct && dec.gate) {
+            // The pull already added the previous prefix in BF16 inside a
+            // block. Save only live boundary prefixes before the slot wraps.
+            if(i%12==0) blocks.push_back(i ? partial.clone() : partial);
+            partial=attention;
             matched::boundary("ffn");
-            post=l.post.run(blocks,partial,fast_mix);
+            post=l.post.run(blocks,partial,post_mix);
+            nsolo+=fast_mix;
+        } else if (i % 12 == 0) {
+            blocks.push_back(partial);
+            partial = direct ? attention.clone() : attention;
+            matched::boundary("ffn");
+            post=l.post.run(blocks,partial,post_mix);
             nsolo+=fast_mix;
         } else if(fast_mix) {
             auto next=at::empty_like(partial);
@@ -771,17 +830,29 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
                 ++npiped;
             } else {
                 matched::boundary("ffn");
-                post=l.post.run(blocks,partial,true,nullptr,&attention,&next);
+                post=l.post.run(blocks,partial,MixPath::fused,nullptr,&attention,&next);
             }
             partial=std::move(next);
             ++nfused;
         } else {
             partial=partial+attention;
             matched::boundary("ffn");
-            post=l.post.run(blocks,partial,false);
+            post=l.post.run(blocks,partial,post_mix);
+        }
+        if(audit && direct) {
+            auto expected=i%12==0 ? reference : prior+reference;
+            auto expected_post=l.post.run(blocks,expected,base_mix);
+            for (auto [a,z]:{std::pair{dec.gate?raw_audit:attention,reference},std::pair{partial,expected},
+                             std::pair{post,expected_post}}) {
+                auto ref=z.to(at::kFloat);
+                auto delta=a.to(at::kFloat)-ref;
+                differences.push_back(at::stack({a.view(at::kShort).ne(z.view(at::kShort)).sum().to(at::kFloat),
+                                      delta.abs().max(),delta.square().sum(),ref.square().sum()}));
+            }
         }
         const bool use_tail=shard_ffn && l.ffn.routed.has_value();
-        auto feed=l.ffn.run(post,*m.group,use_tail?&partial:nullptr,wide,use_tail?lane:nullptr);
+        auto feed=l.ffn.run(post,*m.group,use_tail?&partial:nullptr,wide,use_tail?lane:nullptr,
+                            verify && t==5);
         matched::boundary("ffn_core_end",feed.size(0));
         if(use_tail) {
             // Each 12-layer snapshot must survive future writes to the
@@ -791,6 +862,30 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
         } else partial.add_(feed);
         matched::boundary("layer_end",i);
         timing::mark(timing::Stage::projection);
+    }
+    if(dec.active()) {
+        auto bit=1u<<(b-30);
+        if(!m.group->rank() && (audit || !(m.logged_decode7 & bit))) {
+            m.logged_decode7|=bit;
+            std::cerr<<"[decode7] B="<<b<<" direct="<<m.layers.size()
+                     <<" snapshots="<<(m.layers.size()+11)/12<<" post7="<<post7<<" entry7="<<entry7<<" gate7="<<dec.gate<<" audit="<<audit<<"\n";
+        }
+        if(audit) {
+            auto rows=at::stack(differences).view({-1,3,4});
+            // Inspect all ranks together; no rank-local early exit in a collective.
+            auto stats=m.group->gather(rows).reshape({-1,3,4}).cpu();
+            TORCH_CHECK(at::isfinite(stats).all().item<bool>(),"nonfinite DECODE7 audit");
+            if(!m.group->rank()) {
+                for (int j=0;j<3;++j) {
+                    auto stage=stats.select(1,j);
+                    auto sum=stage.sum(0);
+                    std::cerr<<"[decode7] B="<<b<<" stage="<<j
+                             <<" bitdiff="<<sum[0].item<int64_t>()
+                             <<" max="<<stage.select(1,1).max().item<float>()
+                             <<" rel="<<at::sqrt(sum[2]/sum[3].clamp_min(1.e-20)).item<float>()<<"\n";
+                }
+            }
+        }
     }
     if(npiped && !m.group->rank()) {
         const unsigned bit=t==16384 ? 2u : 1u;
@@ -811,7 +906,7 @@ std::pair<Tensor,Tensor> Network::forward(Tensor ids, int span, bool verify,
         select(partial);
         for (auto& x : blocks) select(x);
     }
-    auto hidden = m.last.run(blocks,partial,fast_mix);
+    auto hidden = m.last.run(blocks,partial,base_mix);
     nsolo+=fast_mix;
     if((fast_mix || shard_ffn) && !m.group->rank()) {
         unsigned shape=wide ? (t==8192?4u:5u) : verify ? 3u : b*t==2048 ? 1u : b*t==4096 ? 2u : 0u;

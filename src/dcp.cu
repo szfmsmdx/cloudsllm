@@ -1,4 +1,5 @@
 #include "cloudsllm/dcp.cuh"
+#include "cloudsllm/stripe7.hpp"
 #include "dcp_local4.cuh"
 #include "mla4.h"
 #include <math_constants.h>
@@ -7,6 +8,7 @@
 
 namespace cloudsllm::dcp {
 namespace {
+static_assert(ranks==stripe7::peers && top_k==stripe7::top);
 // Every page contributes exactly 8 keys to each rank. Do not read page
 // entries past the request length: those slots are free or belong to a peer.
 __device__ int slot(Layout m, int b, int local) {
@@ -98,7 +100,7 @@ __global__ void index_scores(Layout m, const bf* q, const bf* weights, const bf*
 // Reuse one 16-key fragment across adjacent query tokens. Eight warps
 // share the projected query heads. Keep the same K order, BF16 inputs,
 // FP32 accumulators and four-lane weighted reduction as index_scores.
-template<int Q>
+template<int Q,bool Trim=false>
 __global__ void tiled_scores(Layout m,const bf* q,const bf* weights,const bf* index,
                              float* out) {
     constexpr int warps=8, vectors=Q*num_heads*index_dim/8;
@@ -109,6 +111,11 @@ __global__ void tiled_scores(Layout m,const bf* q,const bf* weights,const bf* in
     const int last=m.lengths[b]+row%m.steps+Q-1;
     const int tid=threadIdx.y*32+lane;
 
+    // CTA-uniform exit before the shared-Q barrier. The final verification
+    // row has the widest prefix, including any newly crossed page.
+    if constexpr (Trim) {
+        if (int(blockIdx.x)*warps*16>=stripe7::width(last+1)) return;
+    }
     if (int(blockIdx.x)*warps*16*ranks+m.rank<=last) {
         auto* base=reinterpret_cast<const uint4*>(q+row*num_heads*index_dim);
         #pragma unroll
@@ -178,12 +185,17 @@ __global__ void mask_padding(float* p,int count) {
     if (i<count) p[i]=-CUDART_INF_F;
 }
 
+__global__ void mask_padding7(float* p,int span) {
+    p[blockIdx.x*span+threadIdx.x]=-CUDART_INF_F;
+}
+
+template<bool Stripe=false>
 __global__ void gather_rows(Layout m, Peers peers, const int64_t* ids, int count,
                             int first, bf* out) {
     const int row = blockIdx.y, col = blockIdx.x;
     const auto dst = (size_t(row)*count+col)*kv_dim;
     const int64_t encoded = ids[size_t(row)*count+col];
-    const int global = first + row;
+    const int global = Stripe ? stripe7::query(m.rank,row) : first+row;
     uint4 data{};
     if (encoded >= 0 && global < m.batch*m.steps) {
         const int peer = encoded / m.local_span, local = encoded % m.local_span;
@@ -229,9 +241,30 @@ cudaError_t score_tiled(Layout m,const bf* q,const bf* weights,const bf* index,
     if (padding) mask_padding<<<(padding+255)/256,256,0,stream>>>(out+size_t(rows)*m.local_span,padding);
     return cudaGetLastError();
 }
+cudaError_t score_trim7(Layout m,const bf* q,const bf* weights,const bf* index,
+                        float* out,cudaStream_t stream) {
+    if (!stripe7::shape(m.batch,m.steps,m.local_span*ranks))
+        return cudaErrorInvalidValue;
+    tiled_scores<5,true><<<dim3((m.local_span+127)/128,m.batch),dim3(32,8),0,stream>>>(
+        m,q,weights,index,out);
+    auto err=cudaGetLastError();
+    if (err!=cudaSuccess) return err;
+    int rows=m.batch*m.steps,padding=(ranks-rows%ranks)%ranks;
+    if (padding)
+        mask_padding7<<<padding,top_k/ranks,0,stream>>>(out+size_t(rows)*m.local_span,m.local_span);
+    return cudaGetLastError();
+}
 cudaError_t gather(Layout map, Peers peers, const int64_t* selected, int count,
                    int first, int n, bf* out, cudaStream_t stream) {
-    gather_rows<<<dim3(count,n),64,0,stream>>>(map,peers,selected,count,first,out);
+    gather_rows<false><<<dim3(count,n),64,0,stream>>>(map,peers,selected,count,first,out);
+    return cudaGetLastError();
+}
+cudaError_t gather_stripe7(Layout m,Peers peers,const int64_t* selected,int n,
+                           bf* out,cudaStream_t stream) {
+    if (!stripe7::shape(m.batch,m.steps,m.local_span*ranks) ||
+        n!=(m.batch*m.steps+ranks-1)/ranks)
+        return cudaErrorInvalidValue;
+    gather_rows<true><<<dim3(top_k,n),64,0,stream>>>(m,peers,selected,top_k,0,out);
     return cudaGetLastError();
 }
 } // namespace cloudsllm::dcp

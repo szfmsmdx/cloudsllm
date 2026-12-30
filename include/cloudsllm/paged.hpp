@@ -26,7 +26,7 @@ public:
     // Queries and outputs are TP-local. qa is computed once per rank.
     at::Tensor run(const PagedPool& pool, const at::Tensor& pages, const at::Tensor& lengths,
                    int span, const at::Tensor& x, const at::Tensor& qa,
-                   const at::Tensor& kv) const;
+                   const at::Tensor& kv, bool verify5=false) const;
 private:
     int number_;
     at::Tensor wk_, wq_, mix_, norm_, bias_, query_, keys_, values_;

@@ -18,6 +18,8 @@ __device__ __forceinline__ void sync(State s) {
         unsigned next=s.counter[blockIdx.x]+8u;
         s.counter[blockIdx.x]=next;
         asm volatile("multimem.red.release.sys.global.add.u32 [%0],1;"::"l"(s.mc_signal+pos):"memory");
+        // Signal via multicast, poll the same counter via its unicast alias.
+        asm volatile("fence.proxy.alias;":::"memory");
         auto start=clock64();
         unsigned got;
         do {

@@ -3,8 +3,184 @@
 #include <cassert>
 #include <random>
 
+static void tail7() {
+    using namespace cloudsllm::schedule;
+    LastCall call;
+    assert(!call.finishing(0,1) && !call.finishing(257,5) && !call.finishing(102,0));
+    assert(call.finishing(102,1) && call.finishing(256,5) && !call.finishing(107,6));
+    const auto policy=Overlap::sustained;
+    auto pull=[&](int batch,int single,int waiting,bool tail,bool queued) {
+        auto shared=competing(policy,batch,single,waiting,tail,pressure(policy,queued,4,4,true,true));
+        return call.can_pull(widen(policy,shared,batch,48),16384,1,queued,1,4);
+    };
+    assert(pull(11,0,1,false,false) && !pull(12,0,1,false,false));
+    assert(!pull(0,0,1,false,false) && !pull(2,1,1,false,false)); // single present
+    assert(!pull(2,0,2,false,false) && !pull(2,0,1,true,false));
+    // Even one queued prompt that does not force the body down to 4K
+    // must get the FIFO admission opportunity before TAIL7.
+    assert(!pressure(policy,1,4,4,true,true) && !pull(2,0,1,false,true));
+    assert(!call.can_pull(true,8192,1,false,1,4));
+    assert(!call.can_pull(true,16384,0,false,1,4));
+    assert(!call.can_pull(true,16384,1,false,0,4));
+    assert(!call.can_pull(true,16384,1,false,4,4));
+    assert(!call.can_pull(true,16384,1,false,1,1));
+
+    // LAST6 already pulled one verification: neither a second admission
+    // nor an additional TAIL7 turn can charge the same body.
+    call.join();
+    assert(!pull(4,0,1,false,false));
+    call.decoded();
+    assert(!pull(4,0,1,false,false));
+    call.advanced(16384);
+    assert(call.next_gap(1,true)==0);
+    for (int chunk=0;chunk<20;++chunk) {
+        assert(pull(4,0,1,false,false));
+        call.decoded(true);
+        assert(!pull(4,0,1,false,false) && !call.available(16384,1,4,4,48));
+        assert(call.next_gap(4,false)==0); // body must advance even with DRAIN4
+        call.advanced(16384);
+        assert(call.credit() && !pull(4,0,1,false,false));
+        assert(call.next_gap(1,true)==0 && call.next_gap(1,true)==1);
+    }
+    call.decoded(true);
+    call.advanced(4096); // pressure grew during verification
+    assert(!call.credit() && call.next_gap(1,true)==1);
+    call.decoded(true);
+    call.advanced(16384);
+    assert(call.next_gap(1,false)==1 && call.next_gap(1,true)==1); // expires
+    call.decoded(true);
+    call.advanced(16384);
+    assert(call.next_gap(2,true)==2 && !call.credit());
+    call.decoded(true);
+    call.reset(); // body cancelled before it ran
+    assert(call.next_gap(1,false)==1 && !call.credit());
+    call.decoded(true);
+    call.advanced(16384);
+    call.reset(); // cancellation before refill cannot credit its replacement
+    assert(call.next_gap(1,true)==1 && !call.credit());
+    call.decoded(true);
+    call.advanced(16384);
+    assert(call.next_gap(0,true)==0 && !call.credit()); // no decoders left
+}
+
+static void pair7() {
+    using namespace cloudsllm::schedule;
+    PairWindow p;
+    LastCall last;
+    Pending body{4096,327784};
+    const auto policy=Overlap::sustained;
+    assert(p.supported(policy,4) && !p.supported(policy,3) && !p.supported(policy,8));
+    assert(!p.supported(Overlap::balanced,4) && !p.supported(Overlap::throughput,4));
+    auto check=[&](int b=40,bool queued=false,int single=0,int waiting=1) {
+        return p.eligible(competing(policy,b,single,waiting,body.tail(),false),
+                          b,queued,last.idle(),body);
+    };
+    assert(!check()); // even a restored prefix does not arm the interval
+    p.committed(4096,false);
+    assert(check(30) && check(47));
+    assert(!check(29) && !check(40)); // no revival on a queue-free rebound
+    p.committed(4096,false);
+    assert(!check(40,true) && !check());
+    p.committed(4096,false);
+    assert(!check(40,false,1) && !check());
+    p.committed(4096,false);
+    assert(!check(40,false,0,2) && !check());
+    p.committed(4096,false);
+    p.reset(); // old body cancelled; no credit for a slot replacement
+    assert(!check());
+    p.committed(8192,false);
+    assert(!check()); // not a paired block
+    p.committed(4096,false);
+    last.join();
+    assert(!check());
+    last.decoded();
+    assert(last.next_gap(4,false)==0 && !check());
+    last.advanced();
+    p.committed(4096,false);
+    assert(last.credit() && !check());
+    assert(last.next_gap(1,true)==0 && !check());
+    p.committed(4096,false);
+    body={516096,530000};
+    assert(check());
+    body.start+=256;
+    assert(!check()); // FP8 span
+    body={4096,12288};
+    p.committed(4096,false);
+    assert(!check()); // the final tail must stay separate
+    body={4096,327784};
+    p.committed(4096,false);
+    int blocks=0,verifies=0;
+    while (check()) {
+        for (int i=0;i<p.interval;++i) {
+            assert(check());
+            ++verifies;
+        }
+        auto plan=make_plan(std::span(&body,1),p.steps,4,LongPrefill::large,true);
+        assert(!plan.final && plan.steps==8192 && plan.rows.size()==1);
+        body.start+=plan.steps;
+        p.committed(plan.steps,true);
+        ++blocks;
+    }
+    assert(blocks==39 && verifies==312 && body.remaining()==4096);
+}
+
+static void burst7() {
+    using namespace cloudsllm::schedule;
+    BurstWindow w;
+    // flow7-c: one existing decoder, 19 fresh 102-token and 20 fresh
+    // 107-token prompts admitted together; no new requests needed.
+    std::vector<Pending> group(19,{0,102});
+    group.resize(39,{0,107});
+    auto arm=[&](int filled=39,int budget=16384) {
+        auto first=make_plan(group,budget,40);
+        w.committed(group,first,filled,40,budget);
+    };
+    arm();
+    assert(gap(20,48,4)==2 && w.take(20,40,20,true));
+    assert(!w.take(20,40,20,true)); // never chain a third turn
+    std::span<const Pending> rest=std::span(group).subspan(19);
+    auto follow=make_plan(rest,16384,40);
+    assert(follow.final && follow.steps==107 && follow.rows.size()==20);
+    w.committed(rest,follow,39,40,16384);
+    assert(!w.take(20,40,20,true));
+    arm();
+    assert(!w.take(19,39,19,true)); // pending cancellation
+    assert(!w.take(20,40,20,true)); // replacement cannot inherit
+    arm();
+    assert(!w.take(20,39,20,true)); // running cancellation/finish
+    arm();
+    assert(!w.take(20,40,21,true)); // additional FIFO arrival
+    arm();
+    assert(!w.take(20,40,20,false)); // last call, credit or single
+    arm(20);
+    assert(!w.take(20,40,20,true)); // not one admission
+    for (Pending p:std::array<Pending,4>{{{0,108},{256,363},{0,327784},{1,108}}}) {
+        group.back()=p;
+        arm();
+        assert(!w.take(20,40,20,true));
+    }
+    group.back()={0,107};
+    group.front()={256,358}; // even first rectangle must be fresh
+    arm();
+    assert(!w.take(20,40,20,true));
+    group.front()={0,102};
+    for (int i=19;i<39;++i) group[i].length=256;
+    arm();
+    assert(!w.take(20,40,20,true)); // 5120 > row cap
+    group.resize(34);
+    arm(34);
+    assert(!w.take(15,40,15,true)); // small remaining group
+    group.assign(15,{0,102});
+    group.resize(35,{0,107});
+    arm(35);
+    assert(!w.take(20,40,20,true)); // small first group
+}
+
 int main() {
     using namespace cloudsllm::schedule;
+    tail7();
+    pair7();
+    burst7();
     assert(gap(0,48,4)==0 && gap(1,48,4)==1 && gap(12,48,4)==2 && gap(47,48,4)==4);
     assert(gap(0,48,4,true)==0 && gap(1,48,4,true)==4 && gap(3,48,2,true)==2);
     {

@@ -30,6 +30,8 @@ __device__ __forceinline__ void rendezvous(Gate g) {
         *epoch=next;
         int i=blockIdx.x*32;
         asm volatile("multimem.red.release.sys.global.add.u32 [%0],1;"::"l"(g.multi+i):"memory");
+        // Signal via multicast, poll the same counter via its unicast alias.
+        asm volatile("fence.proxy.alias;":::"memory");
         U got, tries=0;
         auto start=clock64();
         do {
