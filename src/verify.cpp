@@ -1,4 +1,5 @@
 #include "cloudsllm/verify.hpp"
+#include "cloudsllm/matched.hpp"
 #include "cloudsllm/network.hpp"
 #include "cloudsllm/distributed_draft.hpp"
 #include <ATen/ATen.h>
@@ -80,7 +81,9 @@ struct Verify::Impl {
         }
         auto input=at::cat({anchors.view({b,1}),tokens},1);
         timing::mark(timing::Stage::draft);
+        matched::boundary("begin");
         auto [logits,aux]=net.forward(input,span,true,true,false);
+        matched::boundary("end");
         Tensor keep,bonus;
         if (dp) std::tie(keep,bonus)=dp->verify(logits,proposal,u5);
         else {

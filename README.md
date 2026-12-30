@@ -2,7 +2,7 @@
 
 cloudsllm 是为 Kimi K3.1 Pro 写的文本推理引擎，运行在单机 8 张 NVIDIA B300 上。C++20 和 CUDA 负责模型前向、请求调度、KV 缓存和 DFlash2 投机解码。Python 网关提供流式文本接口。
 
-[启动服务](docs/service.md) · [性能对比](docs/serving-results.md) · [算子选项](docs/prefill-options.md) · [参与开发](CONTRIBUTING.md)
+[启动服务](docs/service.md) · [性能对比](docs/serving-results.md) · [算子选项](docs/prefill-options.md) · [多请求预填与验证对照](docs/operators7c.md) · [参与开发](CONTRIBUTING.md)
 
 ## 处理 320K 长提示时，短请求要等多久？
 

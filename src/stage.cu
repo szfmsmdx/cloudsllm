@@ -29,3 +29,15 @@ extern "C" cudaError_t cloudsllm_stage(uint8_t* values,bf* keys,int rows,int lay
     return cudaGetLastError();
 }
 } // namespace cloudsllm::dcp
+
+namespace cloudsllm::matched {
+__global__ void store_one_tick(unsigned long long *p) {
+    unsigned long long x;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(x));
+    *p=x;
+}
+cudaError_t clock_write(unsigned long long *p,cudaStream_t s) {
+    store_one_tick<<<1,1,0,s>>>(p);
+    return cudaGetLastError();
+}
+}

@@ -42,7 +42,8 @@ PYBIND11_MODULE(_cloudsllm, m) {
     py::class_<matched::Trace>(m,"MatchedTrace")
         .def(py::init<>())
         .def("begin",&matched::Trace::begin)
-        .def("end",&matched::Trace::end);
+        .def("end",&matched::Trace::end)
+        .def("replay_times",&matched::Trace::replay_times);
     py::class_<Profile>(m,"Profile")
         .def(py::init<>())
         .def("start",&Profile::start)
